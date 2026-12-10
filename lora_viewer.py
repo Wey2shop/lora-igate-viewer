@@ -17,6 +17,7 @@ import calendar
 import json
 import logging
 import mimetypes
+import os
 import re
 import secrets
 import sqlite3
@@ -745,13 +746,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(str(e).encode(), "text/plain", 500)
 
 
+class _Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets us bind a port another program is already listening on,
+    # so we'd silently share it instead of falling back to a free one. Turn it off there.
+    allow_reuse_address = sys.platform != "win32"
+
+
 def start_server() -> str:
     # A fixed port keeps the page's address the same each launch, so the window's saved
     # choices (map key, divider, filters) carry over. Falls back to any free port if taken.
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", int(CFG.get("window_port", 47321))), Handler)
+        srv = _Server(("127.0.0.1", int(CFG.get("window_port", 47321))), Handler)
     except OSError:
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv = _Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{srv.server_address[1]}/"
 
@@ -776,7 +783,79 @@ def pruner():
         time.sleep(6 * 3600)
 
 
+_INSTANCE_MUTEX = None   # held for the life of the process
+
+
+def _focus_existing_window() -> bool:
+    """Find the other copy's window (by title and by being one of our processes) and bring it forward."""
+    import ctypes
+    from ctypes import wintypes
+    u32, k32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    me = os.path.basename(sys.executable).lower()
+    found = []
+
+    def exe_of(hwnd):
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = k32.OpenProcess(0x1000, False, pid.value)        # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ""
+        try:
+            buf, n = ctypes.create_unicode_buffer(520), wintypes.DWORD(520)
+            ok = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+            return os.path.basename(buf.value).lower() if ok else ""
+        finally:
+            k32.CloseHandle(h)
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        n = u32.GetWindowTextLengthW(hwnd)
+        if n and u32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u32.GetWindowTextW(hwnd, buf, n + 1)
+            if buf.value.startswith(APP_NAME) and exe_of(hwnd) == me:
+                found.append(hwnd)
+                return False
+        return True
+
+    u32.EnumWindows(each, 0)
+    if not found:
+        return False
+    hwnd = found[0]
+    u32.ShowWindow(hwnd, 9 if u32.IsIconic(hwnd) else 5)      # SW_RESTORE (back to its last size) / SW_SHOW
+    u32.SetForegroundWindow(hwnd)
+    return True
+
+
+def already_running() -> bool:
+    """Single instance: if another copy is open, bring its window to the front and return True."""
+    global _INSTANCE_MUTEX
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    _INSTANCE_MUTEX = k32.CreateMutexW(None, False, "Local\\LoRaIGateViewer.SingleInstance")
+    if ctypes.get_last_error() != 183:                          # ERROR_ALREADY_EXISTS
+        return False
+    if not _focus_existing_window() and "--minimised" not in sys.argv:
+        # the other copy may still be starting up; say so rather than silently doing nothing
+        ctypes.windll.user32.MessageBoxW(None, f"{APP_NAME} is already running.", APP_NAME, 0x40)
+    return True
+
+
 def main():
+    if "--headless" not in sys.argv and already_running():
+        log.info("another copy is already running; brought it to the front and exiting")
+        return
     log.info("starting %s (db %s)", APP_NAME, DB_PATH)
     for fn in (igate_poller, aprsis_listener, pruner, messenger):
         threading.Thread(target=fn, daemon=True).start()

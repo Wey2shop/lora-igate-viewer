@@ -101,6 +101,10 @@ Click **Save** and you're running.
 - **Map key:** tick station types on/off, "only moving", "only mine", coverage and distance rings. Click **Map key ▾** to tuck it away.
 - **Divider:** drag the bar between the log and the map to resize. Double-click it to reset.
 - **Replay:** drag the slider or press ▶ to play back the period; **Live** returns to now.
+  Hold **Shift** while dragging for fine control (a tenth of the speed). With the slider
+  selected, ← → step through time, and Shift + ← → take smaller steps.
+- **One copy at a time:** opening the app while it's already running brings the existing
+  window to the front instead of starting a second copy.
 - **Messages tab:** conversations on the left, chat on the right. Ticks show *Sent*, *✓ Delivered* (the other station acknowledged) or *No acknowledgement*, with **Try again**. Messages are limited to 67 characters (APRS standard).
 
 ---

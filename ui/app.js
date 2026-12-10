@@ -493,10 +493,13 @@ function range() {
   const start = S.hours > 0 ? end - S.hours * 3600 : (S.packets[0]?.epoch ?? end - 3600);
   return [start, end];
 }
+const SMAX = 100000;          // slider resolution (fine enough for second-level steps over a day)
+const FINE = 0.1;             // Shift-drag moves at a tenth of normal speed
 function syncSlider() {
   const [a, b] = range();
-  if (S.replay == null) { $("#slider").value = 1000; $("#replay-time").textContent = "Drag to replay"; }
-  else { $("#slider").value = Math.round(((S.replay - a) / (b - a)) * 1000); $("#replay-time").textContent = fullTime(S.replay); }
+  const fine = $(".replay").classList.contains("fine") ? " · fine" : "";
+  if (S.replay == null) { $("#slider").value = SMAX; $("#replay-time").textContent = fine ? "Live · fine" : "Drag to replay · Shift = fine"; }
+  else { $("#slider").value = Math.round(((S.replay - a) / (b - a)) * SMAX); $("#replay-time").textContent = fullTime(S.replay) + fine; }
   $("#live").classList.toggle("on", S.replay == null);
 }
 let playTimer = null;
@@ -649,10 +652,39 @@ function wire() {
     if (p && p.lat != null) { S.selPacket = p.id; flyVisible(p.lat, p.lon, 13); render(); }
   };
   $("#panel-close").onclick = () => { S.sel = null; S.selPacket = null; render(); };
-  $("#slider").oninput = (e) => {
+  const slider = $("#slider");
+  const setReplay = (t) => { const [a, b] = range(); S.replay = t >= b ? null : Math.max(a, t); render(); };
+  let fineActive = false;
+  slider.oninput = (e) => {
+    if (fineActive) return syncSlider();   // ignore the browser's own drag while in fine mode
     stopPlay();
     const v = +e.target.value, [a, b] = range();
-    S.replay = v >= 1000 ? null : a + (b - a) * v / 1000; render();
+    setReplay(v >= SMAX ? b : a + (b - a) * v / SMAX);
+  };
+  // Shift + drag: fine mode. The handle follows the mouse at a tenth of the speed, from where it was.
+  slider.addEventListener("mousedown", (e) => { if (e.shiftKey) e.preventDefault(); });
+  slider.onpointerdown = (e) => {
+    if (!e.shiftKey) return;
+    e.preventDefault(); stopPlay();
+    slider.setPointerCapture(e.pointerId);
+    fineActive = true;
+    $(".replay").classList.add("fine");
+    const [a, b] = range(), w = slider.getBoundingClientRect().width;
+    const x0 = e.clientX, t0 = S.replay ?? b;
+    syncSlider();
+    slider.onpointermove = (ev) => setReplay(t0 + ((ev.clientX - x0) / w) * (b - a) * FINE);
+    slider.onpointerup = slider.onpointercancel = () => {
+      slider.onpointermove = slider.onpointerup = slider.onpointercancel = null;
+      fineActive = false;
+      $(".replay").classList.remove("fine"); syncSlider();
+    };
+  };
+  // keyboard: ← → step 1% of the period, Shift + ← → step 0.1%
+  slider.onkeydown = (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault(); stopPlay();
+    const [a, b] = range(), step = (b - a) * (e.shiftKey ? 0.001 : 0.01) * (e.key === "ArrowRight" ? 1 : -1);
+    setReplay((S.replay ?? b) + step);
   };
   $("#live").onclick = () => { stopPlay(); S.replay = null; render(); };
   $("#play").onclick = () => {

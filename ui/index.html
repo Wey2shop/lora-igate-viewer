@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewer-token" content="__VIEWER_TOKEN__">
+<title>LoRa iGate Viewer</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo" aria-hidden="true">◉</span> LoRa iGate Viewer <span id="brand-call" class="brandcall"></span></div>
+  <div class="pills">
+    <span class="pill" id="pill-igate">iGate</span>
+    <span class="pill" id="pill-net">APRS-IS</span>
+  </div>
+  <div class="controls">
+    <label>Show
+      <select id="range">
+        <option value="1">last hour</option>
+        <option value="6">last 6 hours</option>
+        <option value="24" selected>last 24 hours</option>
+        <option value="168">last 7 days</option>
+        <option value="0">everything saved</option>
+      </select>
+    </label>
+    <input type="search" id="search" placeholder="Find callsign" aria-label="Find callsign" spellcheck="false">
+    <button id="gear" class="gear" title="Settings" aria-label="Settings">⚙</button>
+  </div>
+</header>
+
+<main class="shell">
+  <section class="logpane" aria-label="Packet log">
+    <div class="tabs" role="tablist">
+      <button class="tab on" data-f="all">All</button>
+      <button class="tab" data-f="rf">Heard by my iGate</button>
+      <button class="tab" data-f="msg">Messages <span id="unread" class="unread" hidden></span></button>
+    </div>
+    <div id="logview" class="logview">
+      <div class="loghead"><span>UTC</span><span>Station and what happened</span><span>Signal</span></div>
+      <div id="log" class="log"></div>
+      <div class="logfoot" id="logfoot"></div>
+    </div>
+
+    <div id="msgview" class="msgview" hidden>
+      <div class="convs" id="convs"></div>
+      <div class="thread">
+        <div class="threadhead" id="threadhead">New message</div>
+        <div class="bubbles" id="bubbles"></div>
+        <form class="compose" id="compose" autocomplete="off">
+          <div class="crow">
+            <input id="to" placeholder="To callsign" maxlength="9" spellcheck="false" aria-label="To callsign">
+            <select id="route" aria-label="Send via">
+              <option value="auto">Auto: RF, then internet</option>
+              <option value="rf">RF via my iGate</option>
+              <option value="net">Internet (APRS-IS)</option>
+            </select>
+          </div>
+          <div class="crow">
+            <input id="text" placeholder="Message" maxlength="67" aria-label="Message">
+            <span class="count" id="count">67</span>
+            <button type="submit" id="sendbtn" class="btn1">Send</button>
+          </div>
+          <div class="composenote" id="composenote"></div>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <div class="splitter" id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize panes" tabindex="0" title="Drag to resize · double-click to reset"></div>
+
+  <section class="mappane">
+    <div id="map"></div>
+
+    <div class="layers card" id="layers">
+      <button type="button" class="keytoggle" id="keytoggle" aria-expanded="true" title="Hide or show the map key">
+        <span class="cardtitle">Map key</span><span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div class="keybody">
+      <div class="cardtitle">Station types</div>
+      <div id="types" class="types"></div>
+      <label title="Only stations whose position changed in the selected time range"><input type="checkbox" id="moving"> Only moving stations</label>
+      <label title="Only stations with your callsign"><input type="checkbox" id="onlymine"> Only my stations</label>
+      <div class="legend"><span><span class="dot mine"></span>Mine</span><span><span class="dot lora"></span>Other LoRa</span></div>
+      <div class="cardtitle sep">Overlays</div>
+      <label><input type="checkbox" data-layer="coverage"><span class="dot cov"></span>My iGate's coverage</label>
+      <label><input type="checkbox" data-layer="rings" checked><span class="dot ring"></span>Distance rings</label>
+      <label class="sub">Coverage period
+        <select id="covdays"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="0">all time</option></select>
+      </label>
+      <div class="covstats" id="covstats"></div>
+      </div>
+    </div>
+
+    <aside id="panel" class="panel card" hidden>
+      <button class="x" id="panel-close" aria-label="Close">×</button>
+      <div id="panel-body"></div>
+    </aside>
+
+    <div class="replay card">
+      <button id="play" class="iconbtn" aria-label="Play">▶</button>
+      <input type="range" id="slider" min="0" max="1000" value="1000" step="1" aria-label="Replay time">
+      <span id="replay-time" class="rt">Live</span>
+      <button id="live" class="livebtn on">Live</button>
+    </div>
+  </section>
+</main>
+
+<div id="modal" class="modal" hidden>
+  <form id="settings" class="sheet" autocomplete="off" novalidate>
+    <div class="sheethead">
+      <div>
+        <h2 id="settings-title">Settings</h2>
+        <p id="settings-intro" class="intro"></p>
+      </div>
+      <button type="button" class="x" id="settings-close" aria-label="Close">×</button>
+    </div>
+    <div class="sheetbody">
+      <fieldset>
+        <legend><span class="step">1</span> You and your iGate</legend>
+        <div class="grid2">
+          <label>Your callsign<input name="callsign" placeholder="e.g. N0CALL" spellcheck="false"><small>Without an SSID</small></label>
+          <label>iGate callsign<input name="igate_call" placeholder="e.g. N0CALL-10" spellcheck="false"><small>As it beacons, with SSID</small></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend><span class="step">2</span> iGate on your network</legend>
+        <div class="grid3">
+          <label>IP address<input name="igate_host" placeholder="e.g. 192.168.1.50" spellcheck="false"><small>The address of its web page</small></label>
+          <label>Web port<input name="igate_web_port" type="number" min="1" max="65535"></label>
+          <label>KISS TCP port<input name="igate_kiss_port" type="number" min="0" max="65535"><small>For sending over RF · 0 = off</small></label>
+        </div>
+        <div class="testrow"><button type="button" id="test-igate" class="btn2">Test connection</button><span id="test-result" class="testresult"></span></div>
+        <label class="check"><input type="checkbox" name="igate_times_are_utc"> The iGate's clock is set to UTC</label>
+      </fieldset>
+      <fieldset>
+        <legend><span class="step">3</span> Location</legend>
+        <div class="grid3">
+          <label>Latitude<input name="home_lat" placeholder="e.g. 51.50070" inputmode="decimal"></label>
+          <label>Longitude<input name="home_lon" placeholder="e.g. -0.12460" inputmode="decimal"></label>
+          <label>Area to show (km)<input name="aprs_is_radius_km" type="number" min="5" max="1000"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="home_from_beacon"> Keep in step with my iGate's beacon position</label>
+        <small class="hint">Leave latitude and longitude blank to use the iGate's next beacon.</small>
+      </fieldset>
+      <fieldset>
+        <legend><span class="step">4</span> Messaging</legend>
+        <div class="grid2">
+          <label>Send messages as<input name="message_call" placeholder="e.g. N0CALL-7" spellcheck="false"><small>Callsign + SSID 0-15. Pick one no other app of yours uses.</small></label>
+          <label>Default route
+            <select name="message_route">
+              <option value="auto">Auto: RF, then internet if no reply</option>
+              <option value="rf">RF via my iGate only</option>
+              <option value="net">Internet (APRS-IS) only</option>
+            </select>
+          </label>
+        </div>
+        <div class="grid2">
+          <label>APRS-IS passcode<input name="aprs_is_passcode" type="password" autocomplete="new-password"><small id="pc-note">Only needed to send over the internet</small></label>
+          <label>RF path<input name="rf_path" placeholder="WIDE1-1" spellcheck="false"><small>Digipeater path for RF messages</small></label>
+        </div>
+      </fieldset>
+      <fieldset id="startup-set">
+        <legend><span class="step">5</span> Windows</legend>
+        <label class="check"><input type="checkbox" name="start_with_windows"> Start automatically when I sign in to Windows</label>
+        <label class="check indent"><input type="checkbox" name="start_minimised"> Start minimised to the taskbar</label>
+        <small class="hint" id="startup-note">Keeps your packet history complete, since the iGate only holds its last 10 packets.</small>
+      </fieldset>
+      <details>
+        <summary>Advanced</summary>
+        <div class="grid2">
+          <label>APRS-IS server<input name="aprs_is_server" spellcheck="false"></label>
+          <label>APRS-IS port<input name="aprs_is_port" type="number"></label>
+          <label>Read the iGate every (seconds)<input name="igate_poll_seconds" type="number" min="3" max="300"></label>
+          <label>Keep internet packets (days)<input name="keep_internet_packets_days" type="number" min="0"><small>Packets your iGate heard are kept forever</small></label>
+        </div>
+        <label class="check"><input type="checkbox" name="aprs_is_enabled"> Connect to APRS-IS</label>
+      </details>
+    </div>
+    <div class="sheetfoot">
+      <span class="formerr" id="formerr"></span>
+      <button type="submit" class="btn1" id="save">Save</button>
+    </div>
+  </form>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.heat/0.2.0/leaflet-heat.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

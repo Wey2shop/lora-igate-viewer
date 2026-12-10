@@ -1,0 +1,804 @@
+"""
+LoRa iGate Viewer — live log, map and messaging for a LoRa APRS iGate (CA2RXU firmware).
+
+Receives from:
+  * the iGate's own web server: /received-packets.json (packets with RSSI/SNR) and /stations.json
+  * APRS-IS: LoRa stations within a radius of the iGate, everything the iGate gated, and messages to you
+Transmits (messages and acks only, when you send one):
+  * over RF through the iGate's KISS TCP port, and/or
+  * over the internet to APRS-IS (needs your APRS-IS passcode)
+
+Settings live in config.json next to the program; history in lora-viewer.db.
+The window is a local web page (ui/) served on 127.0.0.1 and shown with pywebview.
+"""
+from __future__ import annotations
+
+import calendar
+import json
+import logging
+import mimetypes
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import aprslib
+from aprslib.exceptions import LoginError
+
+import kiss
+from decode import decode, distance_km
+
+APP_NAME = "LoRa iGate Viewer"
+TOCALL = "APZLVW"          # APZxxx = experimental software tocall
+FROZEN = getattr(sys, "frozen", False)
+BASE_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).parent
+UI_DIR = (Path(sys._MEIPASS) if FROZEN else Path(__file__).parent) / "ui"
+CONFIG_PATH = BASE_DIR / "config.json"
+DB_PATH = BASE_DIR / "lora-viewer.db"
+LOG_PATH = BASE_DIR / "lora-viewer.log"
+TOKEN = secrets.token_hex(16)   # only the app's own page knows this; required for every change
+
+DEFAULT_CONFIG = {
+    "setup_done": False,
+    "callsign": "",                 # your callsign without SSID, e.g. N0CALL
+    "igate_call": "",               # e.g. N0CALL-10
+    "igate_host": "",               # iGate IP address on your network
+    "igate_web_port": 80,
+    "igate_kiss_port": 8001,
+    "home_lat": None,
+    "home_lon": None,
+    "home_from_beacon": True,       # follow the iGate's own beacon position
+    "igate_poll_seconds": 10,
+    "igate_times_are_utc": True,
+    "aprs_is_enabled": True,
+    "aprs_is_server": "rotate.aprs2.net",
+    "aprs_is_port": 14580,
+    "aprs_is_passcode": "",         # blank = receive only
+    "aprs_is_radius_km": 150,
+    "message_call": "",             # callsign+SSID your messages come from, e.g. N0CALL-7
+    "message_route": "auto",        # auto | rf | net
+    "rf_path": "WIDE1-1",
+    "keep_internet_packets_days": 30,
+}
+EDITABLE = [k for k in DEFAULT_CONFIG if k != "setup_done"]
+
+logging.basicConfig(filename=LOG_PATH, level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("aprslib").setLevel(logging.CRITICAL)
+log = logging.getLogger("viewer")
+
+CALL_RE = re.compile(r"^[A-Z0-9]{1,6}(-[A-Z0-9]{1,2})?$")
+ADDRESSEE_RE = re.compile(r"^[A-Z0-9-]{1,9}$")
+LORA_IGATE_TOCALLS = ("APLRG", "APLG", "APLIG", "APLHI", "APLHM")
+
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            old = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg.update({k: v for k, v in old.items() if k in DEFAULT_CONFIG})
+            # migrate the first version's settings
+            if "igate_url" in old and not old.get("igate_host"):
+                u = urlparse(old["igate_url"])
+                cfg["igate_host"], cfg["igate_web_port"] = u.hostname or "", u.port or 80
+            if old.get("my_callsign_prefix") and not old.get("callsign"):
+                cfg["callsign"] = old["my_callsign_prefix"]
+        except Exception as e:
+            log.error("config.json unreadable, using defaults: %s", e)
+    return cfg
+
+
+def save_config():
+    CONFIG_PATH.write_text(json.dumps(CFG, indent=2), encoding="utf-8")
+
+
+CFG = load_config()
+G = {}   # values derived from CFG
+
+
+def derive():
+    G["home"] = ((float(CFG["home_lat"]), float(CFG["home_lon"]))
+                 if CFG["home_lat"] is not None and CFG["home_lon"] is not None else None)
+    G["igate"] = (CFG["igate_call"] or "").upper()
+    G["prefix"] = (CFG["callsign"] or "").upper()
+    G["msg_call"] = (CFG["message_call"] or "").upper()
+    host = (CFG["igate_host"] or "").strip()
+    port = int(CFG["igate_web_port"] or 80)
+    G["igate_base"] = f"http://{host}" + ("" if port == 80 else f":{port}") if host else ""
+
+
+derive()
+
+# ----------------------------------------------------------------------------
+# Database
+# ----------------------------------------------------------------------------
+DB_LOCK = threading.RLock()
+DB = sqlite3.connect(DB_PATH, check_same_thread=False)
+DB.row_factory = sqlite3.Row
+DB.executescript("""
+CREATE TABLE IF NOT EXISTS packets (
+  id INTEGER PRIMARY KEY,
+  epoch REAL NOT NULL,
+  source TEXT NOT NULL,         -- 'rf' (heard by my iGate) | 'net' (APRS-IS)
+  src TEXT, dest TEXT, path TEXT, info TEXT, raw TEXT,
+  rssi REAL, snr REAL,
+  kind TEXT, english TEXT,
+  lat REAL, lon REAL, symbol TEXT, symbol_table TEXT, km REAL,
+  addressee TEXT, gate TEXT, direct INTEGER, lora INTEGER,
+  dup INTEGER DEFAULT 0,
+  UNIQUE(source, epoch, raw)
+);
+CREATE INDEX IF NOT EXISTS ix_epoch ON packets(epoch);
+CREATE INDEX IF NOT EXISTS ix_src ON packets(src);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY,
+  epoch REAL NOT NULL,
+  dir TEXT NOT NULL,            -- 'out' | 'in'
+  peer TEXT NOT NULL,           -- the other station
+  my_call TEXT,
+  text TEXT,
+  msgno TEXT,
+  route TEXT,                   -- out: auto|rf|net ; in: rf|net (how it arrived)
+  status TEXT,                  -- out: queued|sent|delivered|rejected|failed|error ; in: received
+  tries INTEGER DEFAULT 0,
+  next_try REAL,
+  via TEXT,                     -- how each attempt went out, e.g. "RF, RF, internet"
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_msg_peer ON messages(peer);
+""")
+DB.execute("UPDATE packets SET lora=1 WHERE source='rf' AND lora=0")
+DB.commit()
+
+LORA_SRCS = {r[0] for r in DB.execute("SELECT DISTINCT src FROM packets WHERE lora=1")}
+LORA_GATES = {r[0] for r in DB.execute(
+    "SELECT DISTINCT src FROM packets WHERE " + " OR ".join(f"dest LIKE '{t}%'" for t in LORA_IGATE_TOCALLS))}
+
+STATUS = {
+    "igate": {"ok": False, "error": None, "last_ok": None, "stations": []},
+    "aprsis": {"ok": False, "error": None, "last_packet": None, "packets": 0, "filter": None,
+               "tx": False, "tx_error": None, "login": None},
+    "kiss": {"ok": None, "error": None, "checked": None},
+}
+
+
+def is_mine(call: str | None) -> bool:
+    return bool(G["prefix"] and call and call.upper().split("-")[0] == G["prefix"])
+
+
+def insert_packet(raw: str, epoch: float, source: str, rssi=None, snr=None) -> bool:
+    d = decode(raw, G["home"])
+    src = d["src"]
+    if not src:
+        return False
+    if source == "net" and d["placeholder"]:
+        return False
+    if source == "rf":
+        d["gate"], d["lora"] = G["igate"], True
+    if (d["dest"] or "").upper().startswith(LORA_IGATE_TOCALLS):
+        LORA_GATES.add(src)
+    lora = d["lora"] or src in LORA_SRCS or (d["gate"] in LORA_GATES) or (G["igate"] and d["gate"] == G["igate"])
+    to_me = is_mine(d["addressee"])
+    if source == "net" and not (lora or is_mine(src) or to_me):
+        return False      # LoRa-only viewer: skip 2 m / internet-only stations
+    if lora:
+        LORA_SRCS.add(src)
+    with DB_LOCK:
+        cur = DB.execute(
+            """INSERT OR IGNORE INTO packets
+               (epoch, source, src, dest, path, info, raw, rssi, snr, kind, english, lat, lon,
+                symbol, symbol_table, km, addressee, gate, direct, lora)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (epoch, source, src, d["dest"], ",".join(d["path"]), d["info"], raw, rssi, snr,
+             d["kind"], d["english"], d["lat"], d["lon"], d["symbol"], d["symbol_table"], d["km"],
+             d["addressee"], d["gate"], int(d["direct"]), int(bool(lora))))
+        new = cur.rowcount > 0
+        DB.commit()
+    if new:
+        follow_home(d)
+        if G["msg_call"] and (d["addressee"] or "").upper() == G["msg_call"]:
+            handle_incoming(d, source)
+    return new
+
+
+def follow_home(d):
+    """Keep the map centre on the iGate's own beacon position."""
+    if not (CFG["home_from_beacon"] and G["igate"] and d["src"].upper() == G["igate"] and d["lat"] is not None):
+        return
+    h = G["home"]
+    if h and distance_km(h[0], h[1], d["lat"], d["lon"]) < 0.05:
+        return
+    CFG["home_lat"], CFG["home_lon"] = d["lat"], d["lon"]
+    save_config()
+    derive()
+    log.info("home position updated from %s beacon", G["igate"])
+    if h is None:
+        restart_aprsis()
+
+
+# ----------------------------------------------------------------------------
+# Source 1: the iGate's web server (RSSI/SNR). It only keeps ~10 packets, so poll often.
+# ----------------------------------------------------------------------------
+def http_json(url: str, timeout=6):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", errors="replace"))
+
+
+def igate_poller():
+    st = STATUS["igate"]
+    while True:
+        base = G["igate_base"]
+        if not base:
+            st.update(ok=False, error="iGate address not set")
+            time.sleep(2)
+            continue
+        try:
+            added = 0
+            for p in http_json(f"{base}/received-packets.json"):
+                tm = time.strptime(f"{p['rxDate']} {p['rxTime']}", "%Y-%m-%d %H:%M:%S")
+                epoch = calendar.timegm(tm) if CFG["igate_times_are_utc"] else time.mktime(tm)
+                added += insert_packet(p["packet"], epoch, "rf", p.get("RSSI"), p.get("SNR"))
+            if time.time() - st.get("stations_at", 0) > 60:
+                try:
+                    st["stations"] = http_json(f"{base}/stations.json")
+                    st["stations_at"] = time.time()
+                except Exception:
+                    pass
+            st.update(ok=True, error=None, last_ok=time.time())
+            if added:
+                log.info("iGate: %d new packet(s)", added)
+        except Exception as e:
+            if st["ok"] or st["error"] is None:
+                log.warning("iGate poll failed: %s", e)
+            st.update(ok=False, error=f"Can't reach the iGate at {base} ({type(e).__name__})")
+        time.sleep(max(3, int(CFG["igate_poll_seconds"])))
+
+
+# ----------------------------------------------------------------------------
+# Source 2: APRS-IS. Receive-only unless a passcode is set (then it can also send messages).
+# ----------------------------------------------------------------------------
+AIS = {"conn": None, "gen": 0}
+AIS_SEND_LOCK = threading.Lock()
+
+
+def restart_aprsis():
+    AIS["gen"] += 1
+    c = AIS["conn"]
+    if c:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+def aprsis_filter() -> str:
+    parts = []
+    if G["home"]:
+        parts.append(f"r/{G['home'][0]:.3f}/{G['home'][1]:.3f}/{int(CFG['aprs_is_radius_km'])}")
+    if G["igate"]:
+        parts.append(f"e/{G['igate']}")
+    if G["prefix"]:
+        parts.append(f"b/{G['prefix']}*")
+    if G["msg_call"]:
+        parts.append(f"g/{G['msg_call']}")
+    return " ".join(parts)
+
+
+def aprsis_listener():
+    st = STATUS["aprsis"]
+    while True:
+        gen = AIS["gen"]
+        flt = aprsis_filter()
+        if not CFG["aprs_is_enabled"] or not flt:
+            st.update(ok=False, tx=False, error="Turned off" if not CFG["aprs_is_enabled"] else "Waiting for setup")
+            while gen == AIS["gen"]:
+                time.sleep(1)
+            continue
+        login = G["msg_call"] or G["prefix"] or "N0CALL"
+        pc = str(CFG["aprs_is_passcode"] or "").strip() or "-1"
+        try:
+            ais = aprslib.IS(login, passwd=pc, host=CFG["aprs_is_server"], port=int(CFG["aprs_is_port"]))
+            ais.set_filter(flt)
+            tx_error = None
+            try:
+                ais.connect(blocking=False)
+            except LoginError:
+                if pc == "-1":
+                    raise
+                tx_error = f"APRS-IS didn't accept the passcode for {login}, so it's receive-only"
+                pc = "-1"
+                ais = aprslib.IS(login, passwd="-1", host=CFG["aprs_is_server"], port=int(CFG["aprs_is_port"]))
+                ais.set_filter(flt)
+                ais.connect(blocking=False)
+            AIS["conn"] = ais
+            st.update(ok=True, error=None, filter=flt, login=login, tx=pc != "-1", tx_error=tx_error)
+            log.info("APRS-IS connected as %s (%s), filter %s", login, "can send" if pc != "-1" else "receive only", flt)
+
+            def on_line(line):
+                if gen != AIS["gen"]:
+                    raise ConnectionAbortedError("settings changed")
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", errors="replace")
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    return
+                if insert_packet(line, time.time(), "net"):
+                    st["packets"] += 1
+                st["last_packet"] = time.time()
+
+            ais.consumer(on_line, raw=True, blocking=True)
+        except Exception as e:
+            if gen == AIS["gen"]:
+                log.warning("APRS-IS error: %s", e)
+                st.update(ok=False, tx=False, error=f"APRS-IS disconnected ({type(e).__name__}); retrying")
+        finally:
+            AIS["conn"] = None
+        if gen == AIS["gen"]:
+            for _ in range(15):
+                if gen != AIS["gen"]:
+                    break
+                time.sleep(1)
+
+
+# ----------------------------------------------------------------------------
+# Messaging (APRS messages with acks, retries and RF → internet fallback)
+# ----------------------------------------------------------------------------
+RETRY_AFTER = [30, 60, 120]      # seconds between attempts; 4 attempts in total
+RECENT_ACKS: dict[str, float] = {}
+
+
+def rf_ready() -> bool:
+    return bool(CFG["igate_host"] and CFG["igate_kiss_port"] and kiss.valid_ax25_call(G["msg_call"]))
+
+
+def net_ready() -> bool:
+    return bool(STATUS["aprsis"]["tx"] and AIS["conn"])
+
+
+def transmit(info: str, how: str):
+    """Send one APRS info field from my messaging callsign. how = 'rf' | 'net'."""
+    call = G["msg_call"]
+    if how == "rf":
+        path = ",".join(p.strip().upper() for p in (CFG["rf_path"] or "").split(",") if p.strip())
+        kiss.send(CFG["igate_host"], CFG["igate_kiss_port"], f"{call}>{TOCALL}{',' + path if path else ''}:{info}")
+    else:
+        with AIS_SEND_LOCK:
+            conn = AIS["conn"]
+            if not conn or not STATUS["aprsis"]["tx"]:
+                raise RuntimeError("APRS-IS isn't connected with a passcode")
+            conn.sendall(f"{call}>{TOCALL},TCPIP*:{info}")
+    log.info("TX %s: %s", how, info)
+
+
+def next_msgno() -> str:
+    with DB_LOCK:
+        n = DB.execute("SELECT COUNT(*) FROM messages WHERE dir='out'").fetchone()[0]
+    return str(n % 99999 + 1)
+
+
+def queue_message(to: str, text: str, route: str) -> dict:
+    to = (to or "").strip().upper()
+    if not ADDRESSEE_RE.match(to):
+        raise ValueError("Enter a callsign (up to 9 letters, numbers or -)")
+    text = re.sub(r"[|~{]", "", (text or "").strip()).encode("ascii", "replace").decode()
+    if not text:
+        raise ValueError("Type a message")
+    if len(text) > 67:
+        raise ValueError("Messages can be at most 67 characters")
+    if not G["msg_call"]:
+        raise ValueError("Set your messaging callsign in Settings first")
+    if route not in ("auto", "rf", "net"):
+        route = "auto"
+    if route == "rf" and not rf_ready():
+        raise ValueError("RF sending needs the iGate address, KISS port and a valid messaging callsign (max 6 characters + SSID 0-15)")
+    if route == "net" and not net_ready():
+        raise ValueError("Internet sending needs your APRS-IS passcode in Settings")
+    if route == "auto" and not (rf_ready() or net_ready()):
+        raise ValueError("No way to send yet: set up the iGate KISS port or an APRS-IS passcode in Settings")
+    with DB_LOCK:
+        cur = DB.execute("""INSERT INTO messages (epoch, dir, peer, my_call, text, msgno, route, status, tries, next_try, via)
+                            VALUES (?, 'out', ?, ?, ?, ?, ?, 'queued', 0, 0, '')""",
+                         (time.time(), to, G["msg_call"], text, next_msgno(), route))
+        DB.commit()
+        mid = cur.lastrowid
+    MSG_EVENT.set()
+    return {"id": mid}
+
+
+MSG_EVENT = threading.Event()
+
+
+def messenger():
+    while True:
+        MSG_EVENT.wait(1)
+        MSG_EVENT.clear()
+        now = time.time()
+        with DB_LOCK:
+            due = [dict(r) for r in DB.execute(
+                "SELECT * FROM messages WHERE dir='out' AND status IN ('queued','sent') AND next_try<=?", (now,))]
+        for m in due:
+            if m["tries"] > len(RETRY_AFTER):
+                with DB_LOCK:
+                    DB.execute("UPDATE messages SET status='failed' WHERE id=?", (m["id"],))
+                    DB.commit()
+                continue
+            route = m["route"]
+            if route == "auto":   # like the bot: RF first, then the internet if no ack came back
+                how = "rf" if (m["tries"] == 0 and rf_ready()) or not net_ready() else "net"
+            else:
+                how = route
+            info = f":{m['peer']:<9}:{m['text']}{{{m['msgno']}"
+            try:
+                if how == "rf" and not rf_ready():
+                    raise RuntimeError("RF sending isn't set up")
+                transmit(info, how)
+                via = (m["via"] + ", " if m["via"] else "") + ("RF" if how == "rf" else "internet")
+                with DB_LOCK:
+                    DB.execute("UPDATE messages SET status='sent', tries=tries+1, next_try=?, via=?, error=NULL WHERE id=?",
+                               (now + RETRY_AFTER[min(m["tries"], len(RETRY_AFTER) - 1)], via, m["id"]))
+                    DB.commit()
+            except Exception as e:
+                log.warning("send failed: %s", e)
+                if how == "rf":
+                    STATUS["kiss"].update(ok=False, error=str(e), checked=time.time())
+                with DB_LOCK:
+                    DB.execute("UPDATE messages SET status='error', error=? WHERE id=?",
+                               (f"{'RF via iGate' if how == 'rf' else 'Internet'}: {e}", m["id"]))
+                    DB.commit()
+            else:
+                if how == "rf":
+                    STATUS["kiss"].update(ok=True, error=None, checked=time.time())
+
+
+def handle_incoming(d: dict, source: str):
+    peer, msgno = d["src"].upper(), d.get("msgno")
+    with DB_LOCK:
+        if d["kind"] == "ack" and msgno:
+            DB.execute("""UPDATE messages SET status=? WHERE dir='out' AND peer=? AND msgno=?
+                          AND status IN ('queued','sent','failed','error')""",
+                       ("delivered" if d.get("response") == "ack" else "rejected", peer, str(msgno)))
+            DB.commit()
+            MSG_EVENT.set()
+            return
+        if d["kind"] not in ("message", "bulletin"):
+            return
+        seen = DB.execute("""SELECT 1 FROM messages WHERE dir='in' AND peer=? AND IFNULL(msgno,'')=? AND text=?
+                             AND epoch>?""", (peer, str(msgno or ""), d["text"], time.time() - 3600)).fetchone()
+        if not seen:
+            DB.execute("""INSERT INTO messages (epoch, dir, peer, my_call, text, msgno, route, status)
+                          VALUES (?, 'in', ?, ?, ?, ?, ?, 'received')""",
+                       (time.time(), peer, G["msg_call"], d["text"], msgno, source))
+            DB.commit()
+    if msgno:   # acknowledge it, back the way it came (the sender keeps retrying until it hears an ack)
+        key = f"{peer}|{msgno}"
+        if time.time() - RECENT_ACKS.get(key, 0) < 15:
+            return
+        RECENT_ACKS[key] = time.time()
+        how = "rf" if source == "rf" and rf_ready() else "net" if net_ready() else "rf" if rf_ready() else None
+        if how:
+            threading.Thread(target=_safe_tx, args=(f":{peer:<9}:ack{msgno}", how), daemon=True).start()
+
+
+def _safe_tx(info, how):
+    try:
+        transmit(info, how)
+    except Exception as e:
+        log.warning("ack failed: %s", e)
+
+
+# ----------------------------------------------------------------------------
+# Start with Windows (per-user "Run" registry entry; no admin rights needed)
+# ----------------------------------------------------------------------------
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "LoRa iGate Viewer"
+
+
+def startup_command(minimised: bool) -> str:
+    return f'"{sys.executable}"' + (" --minimised" if minimised else "")
+
+
+def get_startup() -> dict:
+    """{'enabled': bool, 'minimised': bool, 'available': bool} — available only for the packaged .exe."""
+    out = {"enabled": False, "minimised": False, "available": FROZEN and sys.platform == "win32"}
+    if sys.platform != "win32":
+        return out
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            val, _ = winreg.QueryValueEx(k, RUN_NAME)
+        out["enabled"] = True
+        out["minimised"] = "--minimised" in val
+        out["path_ok"] = sys.executable.lower() in val.lower()   # False if the exe was moved
+    except OSError:
+        pass
+    return out
+
+
+def set_startup(enabled: bool, minimised: bool) -> None:
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if enabled:
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, startup_command(minimised))
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except FileNotFoundError:
+                pass
+
+
+# ----------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------
+def public_settings() -> dict:
+    s = {k: CFG[k] for k in EDITABLE if k != "aprs_is_passcode"}
+    s["has_passcode"] = bool(str(CFG["aprs_is_passcode"] or "").strip())
+    s["setup_done"] = CFG["setup_done"]
+    st = get_startup()
+    s["start_with_windows"], s["start_minimised"], s["startup_available"] = st["enabled"], st["minimised"], st["available"]
+    return s
+
+
+def apply_settings(new: dict) -> dict:
+    errs = {}
+    c = dict(CFG)
+    for k in EDITABLE:
+        if k in new and k != "aprs_is_passcode":
+            c[k] = new[k]
+    if new.get("aprs_is_passcode"):
+        c["aprs_is_passcode"] = str(new["aprs_is_passcode"]).strip()
+    if new.get("clear_passcode"):
+        c["aprs_is_passcode"] = ""
+    for k in ("callsign", "igate_call", "message_call"):
+        c[k] = str(c.get(k) or "").strip().upper()
+    c["igate_host"] = re.sub(r"^https?://", "", str(c.get("igate_host") or "").strip()).strip("/")
+    if not CALL_RE.match(c["callsign"]) or "-" in c["callsign"]:
+        errs["callsign"] = "Your callsign, without an SSID (e.g. N0CALL)"
+    if not CALL_RE.match(c["igate_call"]):
+        errs["igate_call"] = "Your iGate's callsign with SSID (e.g. N0CALL-10)"
+    if c["message_call"] and not kiss.valid_ax25_call(c["message_call"]):
+        errs["message_call"] = "Callsign + SSID 0-15 (e.g. N0CALL-7)"
+    if not re.match(r"^[A-Za-z0-9.\-]+$", c["igate_host"]):
+        errs["igate_host"] = "The iGate's IP address (e.g. 192.168.1.50)"
+    for k, lo, hi in (("igate_web_port", 1, 65535), ("igate_kiss_port", 0, 65535), ("aprs_is_port", 1, 65535),
+                      ("aprs_is_radius_km", 5, 1000), ("igate_poll_seconds", 3, 300),
+                      ("keep_internet_packets_days", 0, 3650)):
+        try:
+            c[k] = int(c[k])
+            assert lo <= c[k] <= hi
+        except Exception:
+            errs[k] = f"A number from {lo} to {hi}"
+    for k, lo, hi in (("home_lat", -90, 90), ("home_lon", -180, 180)):
+        if c[k] in ("", None):
+            c[k] = None
+            continue
+        try:
+            c[k] = round(float(c[k]), 6)
+            assert lo <= c[k] <= hi
+        except Exception:
+            errs[k] = f"Decimal degrees, {lo} to {hi}"
+    if c["aprs_is_passcode"] and not re.match(r"^-?\d{1,6}$", c["aprs_is_passcode"]):
+        errs["aprs_is_passcode"] = "The APRS-IS passcode is a number"
+    for k in ("home_from_beacon", "igate_times_are_utc", "aprs_is_enabled"):
+        c[k] = bool(c[k])
+    if c["message_route"] not in ("auto", "rf", "net"):
+        c["message_route"] = "auto"
+    if errs:
+        return {"ok": False, "errors": errs}
+    aprs_changed = any(c[k] != CFG[k] for k in ("callsign", "igate_call", "message_call", "home_lat", "home_lon",
+                                                 "aprs_is_enabled", "aprs_is_server", "aprs_is_port",
+                                                 "aprs_is_passcode", "aprs_is_radius_km"))
+    st = get_startup()
+    want_on, want_min = bool(new.get("start_with_windows")), bool(new.get("start_minimised"))
+    if st["available"] and "start_with_windows" in new and \
+            (want_on != st["enabled"] or (want_on and (want_min != st["minimised"] or not st.get("path_ok", True)))):
+        try:
+            set_startup(want_on, want_min)
+            log.info("start with Windows: %s%s", want_on, " (minimised)" if want_on and want_min else "")
+        except OSError as e:
+            return {"ok": False, "errors": {}, "error": f"Couldn't change the Windows startup setting: {e}"}
+    c["setup_done"] = True
+    CFG.update(c)
+    save_config()
+    derive()
+    if aprs_changed:
+        restart_aprsis()
+    log.info("settings saved")
+    return {"ok": True, "settings": public_settings()}
+
+
+def test_igate(host: str, web_port, kiss_port) -> dict:
+    host = re.sub(r"^https?://", "", (host or "").strip()).strip("/")
+    out = {"web": False, "kiss": False, "packets": None, "stations": None}
+    if not host:
+        return out
+    base = f"http://{host}" + ("" if int(web_port or 80) == 80 else f":{int(web_port)}")
+    try:
+        out["packets"] = len(http_json(f"{base}/received-packets.json", timeout=4))
+        out["web"] = True
+        try:
+            st = http_json(f"{base}/stations.json", timeout=4)
+            out["stations"] = len(st)
+        except Exception:
+            pass
+    except Exception as e:
+        out["web_error"] = type(e).__name__
+    if kiss_port:
+        out["kiss"] = kiss.can_connect(host, int(kiss_port))
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Local web server for the window
+# ----------------------------------------------------------------------------
+COLS = ("id", "epoch", "source", "src", "dest", "path", "raw", "rssi", "snr", "kind", "english",
+        "lat", "lon", "symbol", "symbol_table", "km", "addressee", "gate", "direct", "lora", "dup")
+
+
+def rows(sql, args=()):
+    with DB_LOCK:
+        return [dict(r) for r in DB.execute(sql, args).fetchall()]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, body: bytes, ctype: str, code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, obj, code=200):
+        self.send(json.dumps(obj).encode(), "application/json", code)
+
+    def do_POST(self):
+        # Only the app's own page has the token; a custom header also stops other web pages posting here.
+        if self.headers.get("X-Viewer-Token") != TOKEN:
+            return self.json({"error": "forbidden"}, 403)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+            path = urlparse(self.path).path
+            if path == "/api/settings":
+                return self.json(apply_settings(body))
+            if path == "/api/test-igate":
+                return self.json(test_igate(body.get("igate_host"), body.get("igate_web_port"), body.get("igate_kiss_port")))
+            if path == "/api/send":
+                try:
+                    return self.json({"ok": True, **queue_message(body.get("to"), body.get("text"),
+                                                                  body.get("route") or CFG["message_route"])})
+                except ValueError as e:
+                    return self.json({"ok": False, "error": str(e)})
+            if path == "/api/message-retry":
+                with DB_LOCK:
+                    DB.execute("""UPDATE messages SET status='queued', tries=0, next_try=0, error=NULL
+                                  WHERE id=? AND dir='out' AND status IN ('failed','error')""", (int(body.get("id", 0)),))
+                    DB.commit()
+                MSG_EVENT.set()
+                return self.json({"ok": True})
+            return self.json({"error": "not found"}, 404)
+        except Exception as e:
+            log.exception("POST failed")
+            return self.json({"ok": False, "error": str(e)}, 500)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try:
+            if u.path == "/api/status":
+                return self.json({
+                    "status": STATUS, "now": time.time(),
+                    "config": {"igate_call": G["igate"], "callsign": G["prefix"], "msg_call": G["msg_call"],
+                               "home_lat": G["home"][0] if G["home"] else None,
+                               "home_lon": G["home"][1] if G["home"] else None,
+                               "igate_url": G["igate_base"], "aprs_is_radius_km": CFG["aprs_is_radius_km"],
+                               "setup_done": CFG["setup_done"], "message_route": CFG["message_route"]},
+                    "can_send": {"rf": rf_ready(), "net": net_ready()}})
+            if u.path == "/api/settings":
+                return self.json(public_settings())
+            if u.path == "/api/packets":
+                hours = float(q.get("hours", 24))
+                after = int(q.get("after", 0))
+                since = time.time() - hours * 3600 if hours > 0 else 0
+                data = rows(f"SELECT {','.join(COLS)} FROM packets WHERE epoch>=? AND id>? "
+                            "ORDER BY epoch DESC LIMIT 15000", (since, after))
+                return self.json(data[::-1])
+            if u.path == "/api/messages":
+                return self.json(rows("SELECT * FROM messages ORDER BY epoch DESC LIMIT 3000")[::-1])
+            if u.path == "/api/coverage":
+                days = float(q.get("days", 30))
+                since = time.time() - days * 86400 if days > 0 else 0
+                data = rows("""SELECT src, lat, lon, MAX(epoch) AS epoch, MAX(rssi) AS rssi, COUNT(*) AS n,
+                                      MAX(direct) AS direct
+                               FROM packets
+                               WHERE lat IS NOT NULL AND epoch>=? AND src<>?
+                                 AND (source='rf' OR gate=?)
+                               GROUP BY src, ROUND(lat,4), ROUND(lon,4)""",
+                            (since, G["igate"], G["igate"]))
+                return self.json(data)
+            rel = "index.html" if u.path in ("", "/") else u.path.lstrip("/")
+            f = (UI_DIR / rel).resolve()
+            if UI_DIR.resolve() not in f.parents or not f.is_file():
+                return self.send(b"Not found", "text/plain", 404)
+            ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+            body = f.read_bytes()
+            if f.name == "index.html":
+                body = body.replace(b"__VIEWER_TOKEN__", TOKEN.encode())
+            if ctype.startswith("text/") or ctype.endswith("javascript"):
+                ctype += "; charset=utf-8"
+            return self.send(body, ctype)
+        except Exception as e:
+            log.exception("request failed")
+            return self.send(str(e).encode(), "text/plain", 500)
+
+
+def start_server() -> str:
+    # A fixed port keeps the page's address the same each launch, so the window's saved
+    # choices (map key, divider, filters) carry over. Falls back to any free port if taken.
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", int(CFG.get("window_port", 47321))), Handler)
+    except OSError:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{srv.server_address[1]}/"
+
+
+def pruner():
+    """Keep the database small and LoRa-only."""
+    while True:
+        try:
+            days = float(CFG.get("keep_internet_packets_days", 30))
+            p = G["prefix"] + "%" if G["prefix"] else "\x00"
+            with DB_LOCK:
+                n = DB.execute("""DELETE FROM packets WHERE source='net' AND lora=0 AND src NOT LIKE ?
+                                  AND IFNULL(addressee,'') NOT LIKE ?""", (p, p)).rowcount
+                if days > 0:
+                    n += DB.execute("""DELETE FROM packets WHERE source='net' AND IFNULL(gate,'')<>?
+                                       AND epoch<?""", (G["igate"], time.time() - days * 86400)).rowcount
+                DB.commit()
+            if n:
+                log.info("pruned %d internet packets", n)
+        except Exception as e:
+            log.warning("prune failed: %s", e)
+        time.sleep(6 * 3600)
+
+
+def main():
+    log.info("starting %s (db %s)", APP_NAME, DB_PATH)
+    for fn in (igate_poller, aprsis_listener, pruner, messenger):
+        threading.Thread(target=fn, daemon=True).start()
+    url = start_server()
+    if "--headless" in sys.argv:          # for testing: serve only
+        print(url, flush=True)
+        while True:
+            time.sleep(3600)
+    try:
+        import webview
+        title = f"{APP_NAME} · {G['igate']}" if G["igate"] else APP_NAME
+        webview.create_window(title, url, width=1440, height=900, min_size=(900, 600),
+                              minimized="--minimised" in sys.argv)
+        # not private: keep the window's remembered choices (map key, divider, filters) between launches
+        webview.start(private_mode=False, storage_path=str(BASE_DIR / "window-data"))
+    except Exception:
+        log.exception("window failed, falling back to browser")
+        import webbrowser
+        webbrowser.open(url)
+        while True:
+            time.sleep(3600)
+
+
+if __name__ == "__main__":
+    main()

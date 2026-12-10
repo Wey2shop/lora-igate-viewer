@@ -1,0 +1,14 @@
+# your own settings and data — never commit these
+config.json
+lora-viewer.db
+lora-viewer.db-*
+lora-viewer.log
+window-data/
+
+# build output
+*.exe
+build/
+dist/
+*.spec
+__pycache__/
+.venv/

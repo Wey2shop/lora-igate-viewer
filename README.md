@@ -11,6 +11,18 @@ N0CALL-9>APLRT1,WIDE1-1:=/4r$ZMp@z[ $G     →   N0CALL-9 · Position (person / 
 
 > **Not an official CA2RXU project.** This is an independent companion app. It reads the iGate's own web interface and uses its KISS port; it contains no CA2RXU code. All credit for the firmware goes to Ricardo Guzmán, CA2RXU, and its contributors.
 
+## Screenshots
+
+People (walkers and hikers with trackers) within 1000 km:
+
+![The viewer showing LoRa trackers carried by people, with the packet log on the left and the map on the right](docs/screenshots/people.png)
+
+Cars and other vehicles, filtered from the map key:
+
+![The viewer filtered to cars and vehicles across the UK and northern Europe](docs/screenshots/cars.png)
+
+*Callsigns and packet details are blurred in these screenshots.*
+
 ---
 
 ## What it does

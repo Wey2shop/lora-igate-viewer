@@ -295,8 +295,27 @@ def aprsis_filter() -> str:
     return " ".join(parts)
 
 
+AIS_SILENT_LIMIT = 120          # servers send a "#" line every ~20 s; nothing for this long = dead link
+AIS_RETRY_MIN, AIS_RETRY_MAX = 15, 300
+
+
+def _aprsis_watchdog(ais, gen, st):
+    """Close a connection that has gone quiet, so the listener reconnects instead of waiting forever."""
+    while AIS["gen"] == gen and AIS["conn"] is ais:
+        time.sleep(5)
+        if time.time() - st["last_line"] > AIS_SILENT_LIMIT and AIS["conn"] is ais:
+            log.warning("APRS-IS: nothing received for %d s; reconnecting", AIS_SILENT_LIMIT)
+            st["stale"] = True
+            try:
+                ais.close()
+            except Exception:
+                pass
+            return
+
+
 def aprsis_listener():
     st = STATUS["aprsis"]
+    retry = AIS_RETRY_MIN
     while True:
         gen = AIS["gen"]
         flt = aprsis_filter()
@@ -304,9 +323,18 @@ def aprsis_listener():
             st.update(ok=False, tx=False, error="Turned off" if not CFG["aprs_is_enabled"] else "Waiting for setup")
             while gen == AIS["gen"]:
                 time.sleep(1)
+            retry = AIS_RETRY_MIN
             continue
         login = G["msg_call"] or G["prefix"] or "N0CALL"
+        if login == G["igate"]:
+            st.update(ok=False, tx=False, error="Your messaging callsign is the same as your iGate's; "
+                                                "give it a different SSID in Settings")
+            while gen == AIS["gen"]:
+                time.sleep(1)
+            continue
         pc = str(CFG["aprs_is_passcode"] or "").strip() or "-1"
+        connected_at = None
+        st["stale"] = False
         try:
             ais = aprslib.IS(login, passwd=pc, host=CFG["aprs_is_server"], port=int(CFG["aprs_is_port"]))
             ais.set_filter(flt)
@@ -322,8 +350,11 @@ def aprsis_listener():
                 ais.set_filter(flt)
                 ais.connect(blocking=False)
             AIS["conn"] = ais
-            st.update(ok=True, error=None, filter=flt, login=login, tx=pc != "-1", tx_error=tx_error)
+            connected_at = time.time()
+            st.update(ok=True, error=None, filter=flt, login=login, tx=pc != "-1", tx_error=tx_error,
+                      last_line=connected_at, stale=False)
             log.info("APRS-IS connected as %s (%s), filter %s", login, "can send" if pc != "-1" else "receive only", flt)
+            threading.Thread(target=_aprsis_watchdog, args=(ais, gen, st), daemon=True).start()
 
             def on_line(line):
                 if gen != AIS["gen"]:
@@ -331,6 +362,7 @@ def aprsis_listener():
                 if isinstance(line, bytes):
                     line = line.decode("utf-8", errors="replace")
                 line = line.strip()
+                st["last_line"] = time.time()          # any line, including the server's "#" keepalives
                 if not line or line.startswith("#"):
                     return
                 if insert_packet(line, time.time(), "net"):
@@ -340,15 +372,23 @@ def aprsis_listener():
             ais.consumer(on_line, raw=True, blocking=True)
         except Exception as e:
             if gen == AIS["gen"]:
-                log.warning("APRS-IS error: %s", e)
-                st.update(ok=False, tx=False, error=f"APRS-IS disconnected ({type(e).__name__}); retrying")
+                why = "no data from the server" if st.get("stale") else type(e).__name__
+                log.warning("APRS-IS error: %s", "connection went quiet" if st.get("stale") else e)
+                st.update(ok=False, tx=False, error=f"APRS-IS disconnected ({why}); retrying in {retry} s")
         finally:
             AIS["conn"] = None
         if gen == AIS["gen"]:
-            for _ in range(15):
+            # back off on repeated failures (15 s, 30 s, 60 s ... up to 5 min); a connection that
+            # stayed up for a few minutes counts as healthy, so the next retry starts quick again
+            if connected_at and time.time() - connected_at > 180:
+                retry = AIS_RETRY_MIN
+            for _ in range(retry):
                 if gen != AIS["gen"]:
                     break
                 time.sleep(1)
+            retry = min(retry * 2, AIS_RETRY_MAX)
+        else:
+            retry = AIS_RETRY_MIN
 
 
 # ----------------------------------------------------------------------------
@@ -568,6 +608,10 @@ def apply_settings(new: dict) -> dict:
         errs["igate_call"] = "Your iGate's callsign with SSID (e.g. N0CALL-10)"
     if c["message_call"] and not kiss.valid_ax25_call(c["message_call"]):
         errs["message_call"] = "Callsign + SSID 0-15 (e.g. N0CALL-7)"
+    elif c["message_call"] and c["message_call"] == c["igate_call"]:
+        # the app logs in to APRS-IS as this callsign, and so does the iGate: two logins with the
+        # same callsign make the server drop one of them, which could knock the iGate offline
+        errs["message_call"] = "Use a different SSID from your iGate's (e.g. -7), so the two don't clash on APRS-IS"
     if not re.match(r"^[A-Za-z0-9.\-]+$", c["igate_host"]):
         errs["igate_host"] = "The iGate's IP address (e.g. 192.168.1.50)"
     for k, lo, hi in (("igate_web_port", 1, 65535), ("igate_kiss_port", 0, 65535), ("aprs_is_port", 1, 65535),

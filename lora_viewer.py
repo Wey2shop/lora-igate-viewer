@@ -158,6 +158,11 @@ CREATE TABLE IF NOT EXISTS messages (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_msg_peer ON messages(peer);
+CREATE TABLE IF NOT EXISTS elevation (   -- ground height looked up once per place (Open-Meteo)
+  lat REAL NOT NULL, lon REAL NOT NULL,  -- rounded to 4 decimals (~10 m)
+  m REAL,
+  PRIMARY KEY (lat, lon)
+);
 """)
 DB.execute("UPDATE packets SET lora=1 WHERE source='rf' AND lora=0")
 DB.commit()
@@ -716,7 +721,59 @@ def is_moving_symbol(table, code) -> int:
 
 DB.create_function("moving_sym", 2, is_moving_symbol, deterministic=True)
 
-PACKET_CAP = 40000      # safety limit on what one load sends to the window (RF and my own are never capped)
+# ----------------------------------------------------------------------------
+# Ground elevation for the graphs. Trackers often don't send altitude, so the height of the ground at
+# each position comes from Open-Meteo's free elevation API (Copernicus DEM, 90 m). Only coordinates are
+# sent (no callsign or anything else); each place is asked once and kept in the database.
+# ----------------------------------------------------------------------------
+ELEV_URL = "https://api.open-meteo.com/v1/elevation"
+ELEV_BATCH = 100            # the API takes up to 100 points per request
+ELEV_MAX_NEW = 1000         # most new places looked up for one request from the window
+ELEV_LOCK = threading.Lock()
+
+
+def elevations(points) -> dict:
+    keys = []
+    for p in points[:5000]:
+        try:
+            la, lo = round(float(p[0]), 4), round(float(p[1]), 4)
+        except (TypeError, ValueError, IndexError):
+            keys.append(None)
+            continue
+        keys.append((la, lo) if -90 <= la <= 90 and -180 <= lo <= 180 else None)
+    want = sorted({k for k in keys if k})
+    with DB_LOCK:
+        have = {}
+        for i in range(0, len(want), 400):
+            chunk = want[i:i + 400]
+            q = " OR ".join("(lat=? AND lon=?)" for _ in chunk)
+            for la, lo, m in DB.execute(f"SELECT lat, lon, m FROM elevation WHERE {q}", [v for k in chunk for v in k]):
+                have[(la, lo)] = m
+    missing = [k for k in want if k not in have][:ELEV_MAX_NEW]
+    error = None
+    with ELEV_LOCK:         # one batch of lookups at a time
+        for i in range(0, len(missing), ELEV_BATCH):
+            chunk = missing[i:i + ELEV_BATCH]
+            url = (f"{ELEV_URL}?latitude={','.join(str(k[0]) for k in chunk)}"
+                   f"&longitude={','.join(str(k[1]) for k in chunk)}")
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME.replace(' ', '-')}"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    vals = json.loads(r.read().decode("utf-8")).get("elevation") or []
+            except Exception as e:
+                error = f"Couldn't reach the elevation service ({type(e).__name__})"
+                log.warning("elevation lookup failed: %s", e)
+                break
+            rows_ = [(k[0], k[1], float(v) if v is not None else None) for k, v in zip(chunk, vals)]
+            with DB_LOCK:
+                DB.executemany("INSERT OR REPLACE INTO elevation (lat, lon, m) VALUES (?,?,?)", rows_)
+                DB.commit()
+            have.update({(la, lo): m for la, lo, m in rows_})
+    more = len([k for k in want if k not in have])
+    return {"elevation": [have.get(k) if k else None for k in keys], "pending": more, "error": error}
+
+
+PACKET_CAP = 40000     # safety limit on what one load sends to the window (RF and my own are never capped)
 
 
 def load_packets(since: float, until: float) -> dict:
@@ -799,6 +856,8 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             if path == "/api/settings":
                 return self.json(apply_settings(body))
+            if path == "/api/elevation":
+                return self.json(elevations(body.get("points") or []))
             if path == "/api/test-igate":
                 return self.json(test_igate(body.get("igate_host"), body.get("igate_web_port"), body.get("igate_kiss_port")))
             if path == "/api/send":

@@ -79,14 +79,13 @@ const endT = () => S.win ? S.win[1] : S.now;
 const upTo = () => S.replay ?? endT();
 const isMine = (call) => !!S.cfg?.callsign && call.toUpperCase().split("-")[0] === S.cfg.callsign;
 
-function visiblePackets() {
+function visiblePackets(t = upTo()) {
   // hide APRS-IS copies of packets my iGate already logged over RF
   const rfSeen = new Map();
   for (const p of S.packets) if (p.source === "rf") {
     const k = p.src + "|" + info(p.raw);
     (rfSeen.get(k) || rfSeen.set(k, []).get(k)).push(p.epoch);
   }
-  const t = upTo();
   return S.packets.filter((p) => {
     if (p.epoch > t) return false;
     if (p.source === "net") {
@@ -597,6 +596,288 @@ const winQuery = () => S.win ? `from=${Math.floor(S.win[0])}&to=${Math.ceil(S.wi
 let playTimer = null;
 function stopPlay() { clearInterval(playTimer); playTimer = null; $("#play").textContent = "▶"; }
 
+// ---------------------------------------------------------------- journey + graphs (the open station, over the period)
+// Each measure gets its own lane on one shared timeline (different units never share a y-axis).
+const SERIES = [
+  { id: "elev",  name: "Elevation",         unit: "m",    dp: 0, color: "--s1" },   // ground height (Open-Meteo)
+  { id: "speed", name: "Speed",             unit: "km/h", dp: 0, color: "--s2" },
+  { id: "km",    name: "Distance from iGate", unit: "km", dp: 2, color: "--s3" },
+  { id: "rssi",  name: "RSSI",              unit: "dBm",  dp: 0, color: "--s4" },
+  { id: "snr",   name: "SNR",               unit: "dB",   dp: 2, color: "--s5" },
+];
+S.gShow = Object.assign(Object.fromEntries(SERIES.map((s) => [s.id, true])), JSON.parse(localStorage.getItem("graphShow") || "{}"));
+const JITTER_M = 10;   // ignore GPS wobble: a step only counts once the station is this far from the last counted point
+const GAP_S = 15 * 60; // no packet for this long breaks the line instead of drawing straight across
+
+// Ground elevation per place, fetched through the local server (which asks Open-Meteo once per place
+// and keeps the answer). Keys match the server's rounding.
+S.elev = new Map(); S.elevBusy = false; S.elevError = null; S.elevPending = 0;
+const elevKey = (lat, lon) => `${lat.toFixed(4)},${lon.toFixed(4)}`;
+async function fetchElevations(rows) {
+  if (S.elevBusy || Date.now() < (S.elevRetryAt || 0)) return;   // after a failure, wait a minute before asking again
+  const need = [...new Set(rows.filter((r) => r.lat != null && !S.elev.has(elevKey(r.lat, r.lon)))
+    .map((r) => elevKey(r.lat, r.lon)))];
+  if (!need.length) return;
+  S.elevBusy = true; S.elevError = null;
+  try {
+    const res = await post("/api/elevation", { points: need.map((k) => k.split(",").map(Number)) });
+    need.forEach((k, i) => { if (res.elevation[i] != null || !res.error) S.elev.set(k, res.elevation[i]); });
+    S.elevError = res.error; S.elevPending = res.pending;
+  } catch (e) { S.elevError = "Couldn't look up elevation"; }
+  if (S.elevError) S.elevRetryAt = Date.now() + 60000;
+  S.elevBusy = false; S.gKey = null; render();
+}
+
+// The open station's packets over the whole period (not cut at the replay point), one row per packet
+function stationRows(call) {
+  const [a, b] = range();
+  const pk = visiblePackets(Infinity).filter((p) => p.src === call && p.epoch >= a && p.epoch <= b);
+  const reportsSpeed = pk.some((p) => p.kind === "position" && / km\/h/.test(p.english.replace(/ · “.*”$/, "")));
+  return pk.map((p) => {
+    const e = p.english.replace(/ · “.*”$/, "");      // drop the station's own comment text
+    const pos = p.kind === "position" && p.lat != null;
+    const sp = pos ? e.match(/(?:· |, )(\d+(?:\.\d+)?) km\/h/) : null;
+    const ev = pos ? S.elev.get(elevKey(p.lat, p.lon)) : undefined;
+    return { id: p.id, t: p.epoch, lat: p.lat, lon: p.lon,
+      elev: ev ?? null,
+      speed: sp ? +sp[1] : pos && reportsSpeed ? 0 : null,   // trackers leave speed out when standing still
+      km: pos && p.km != null ? p.km : null,
+      rssi: p.source === "rf" ? p.rssi : null, snr: p.source === "rf" ? p.snr : null };
+  });
+}
+function journeyKm(rows) {
+  let m = 0, last = null;
+  for (const r of rows) {
+    if (r.lat == null) continue;
+    if (!last) { last = r; continue; }
+    const d = map.distance([last.lat, last.lon], [r.lat, r.lon]);
+    if (d >= JITTER_M) { m += d; last = r; }
+  }
+  return m / 1000;
+}
+function renderJourney() {
+  const el = $("#journey");
+  if (!S.sel) { el.textContent = "Journey —"; el.dataset.on = ""; S.jKey = null; return; }
+  const key = [S.sel, ...range(), S.packets.length, S.lastId].join("|");
+  if (key === S.jKey) return;     // unchanged: skip the work during replay frames
+  S.jKey = key;
+  const rows = stationRows(S.sel), km = journeyKm(rows);
+  el.dataset.on = "1";
+  el.textContent = `Journey ${rows.some((r) => r.lat != null) ? fmtKm(km) : "—"}`;
+}
+
+const svgNS = "http://www.w3.org/2000/svg";
+const sv = (tag, attrs, parent) => { const n = document.createElementNS(svgNS, tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]); if (parent) parent.appendChild(n); return n; };
+const niceNum = (v, dp) => v == null ? "—" : String(Number(v.toFixed(dp)));
+const seriesVal = (s, v) => v == null ? "—" : s.id === "km" ? fmtKm(v) : `${niceNum(v, s.dp)} ${s.unit}`;
+function niceTicks(lo, hi) {   // two clean ticks spanning the data
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const step = Math.pow(10, Math.floor(Math.log10(hi - lo)));
+  const f = [1, 2, 5, 10].find((m) => (hi - lo) / (step * m) <= 4) * step;
+  return [Math.floor(lo / f) * f, Math.ceil(hi / f) * f];
+}
+
+function renderGraphs() {
+  const box = $("#graphs");
+  if (box.hidden) return;
+  placeGraphs();
+  const body = $("#g-body"), [a, b] = range();
+  // only redraw when what's plotted changes (keeps the hover readout steady); the replay marker moves every frame
+  const key = [S.sel, a, b, S.packets.length, S.lastId, JSON.stringify(S.gShow), S.gTable, S.gMode, S.elev.size,
+    Math.round(body.clientWidth), Math.round(body.clientHeight),
+    document.documentElement.dataset.theme].join("|");
+  if (key === S.gKey) {
+    const m = S.gMarker;
+    if (m) { const on = S.replay != null; m.line.setAttribute("visibility", on ? "visible" : "hidden");
+      if (on) { m.line.setAttribute("x1", m.x(S.replay)); m.line.setAttribute("x2", m.x(S.replay)); } }
+    return;
+  }
+  S.gKey = key; S.gMarker = null;
+  const da = dmyTime(a), db = dmyTime(b);   // same day: give the date once
+  $("#g-sub").textContent = ` · ${da.slice(0, 16)} → ${da.slice(0, 10) === db.slice(0, 10) ? db.slice(11, 16) : db.slice(0, 16)} UTC`;
+  // toggles: a line key in the series colour + the name, so colour never carries identity alone
+  const tg = $("#g-toggles");
+  if (!tg.childElementCount) for (const s of SERIES) {
+    const l = document.createElement("label"); l.className = "gtog";
+    const cb = document.createElement("input"); cb.type = "checkbox"; cb.dataset.s = s.id;
+    const key = document.createElement("i"); key.className = "gkey"; key.style.background = `var(${s.color})`;
+    l.append(cb, key, document.createTextNode(s.name)); tg.appendChild(l);
+  }
+  tg.querySelectorAll("input").forEach((cb) => { cb.checked = !!S.gShow[cb.dataset.s]; });
+  if (!S.sel) { $("#g-title").textContent = "Graphs"; body.innerHTML = `<p class="gempty">Open a station on the map to graph it.</p>`; return; }
+  $("#g-title").textContent = S.sel;
+  const rows = stationRows(S.sel);
+  if (S.gShow.elev) fetchElevations(rows);   // fills in places not looked up yet, then redraws
+  const elevNote = S.gShow.elev && rows.some((r) => r.lat != null)
+    ? (S.elevBusy ? "Looking up elevation…" : S.elevError ? S.elevError + "; will try again shortly."
+      : "Elevation is ground height from Open-Meteo (Copernicus DEM).") : "";
+  const shown = SERIES.filter((s) => S.gShow[s.id]).map((s) => ({ ...s, pts: rows.filter((r) => r[s.id] != null) }));
+  const anyData = shown.some((s) => s.pts.length);
+  if (!shown.length) { body.innerHTML = `<p class="gempty">Tick a measure above to show it.</p>`; return; }
+  if (!anyData && S.elevBusy) { body.innerHTML = `<p class="gempty">Looking up elevation…</p>`; return; }
+  if (!anyData) { body.innerHTML = `<p class="gempty">No ${shown.map((s) => s.name.toLowerCase()).join(", ")} data for ${esc(S.sel)} in this period.</p>`; return; }
+  if (S.gTable) return renderGraphTable(body, rows, shown);
+
+  const overlay = S.gMode !== "lanes";
+  body.innerHTML = "";   // first, so a scrollbar from the last drawing doesn't skew the width
+  const W = Math.max(260, Math.round(body.clientWidth)), R = 14, AX = 22;
+  const L = overlay ? 14 : 52;
+  const x = (t) => L + (t - a) / (b - a || 1) * (W - L - R);
+  let H;
+  const mkSvg = () => sv("svg", { viewBox: `0 0 ${W} ${H}`, class: "gsvg", role: "img",
+    "aria-label": `${S.sel}: ${shown.map((s) => s.name).join(", ")} over time` }, body);
+  const drawLine = (s, g, dy) => {     // the line, broken where packets stop for a while
+    let d = "", prev = null;
+    for (const p of s.pts) {
+      d += (prev && p.t - prev.t <= GAP_S ? "L" : "M") + x(p.t).toFixed(1) + " " + (s.y(p[s.id]) - dy).toFixed(1);
+      prev = p;
+    }
+    sv("path", { d, class: "gline", style: `stroke:var(${s.color})` }, g);
+    if (s.pts.length < 40) for (const p of s.pts)   // few points: show them as small dots
+      sv("circle", { cx: x(p.t), cy: s.y(p[s.id]) - dy, r: 2.5, class: "gdot", style: `fill:var(${s.color})` }, g);
+  };
+  let svg;
+  // the caption goes in first so the chart can take whatever height is left in the window
+  const cap = document.createElement("p"); cap.className = "gcap";
+  const avail = () => body.clientHeight - (cap.isConnected ? cap.offsetHeight + 4 : 0) - (overlay ? 10 : 20);
+  if (overlay) {
+    // One plot: every line is stretched to fill the height over its own range, so shapes and timing
+    // line up for comparison. No y-axis (the ranges differ); real values are in the hover readout.
+    const empty = shown.filter((s) => !s.pts.length).map((s) => s.name);
+    cap.textContent = "Each line is scaled to its own range so their shapes can be compared; hover for values." +
+      (empty.length && !(S.elevBusy && empty.length === 1 && empty[0] === "Elevation")
+        ? ` No ${empty.join(", ").toLowerCase()} data in this period.` : "") + (elevNote ? " " + elevNote : "");
+    body.appendChild(cap);
+    const PH = Math.max(60, avail() - AX - 6), PAD = 8;
+    H = PH + AX + 6;
+    svg = mkSvg(); svg.classList.add("flat");
+    for (const s of shown) {
+      s.top = 0;
+      if (!s.pts.length) continue;
+      const vals = s.pts.map((p) => p[s.id]);
+      let lo = Math.min(...vals), hi = Math.max(...vals);
+      if (lo === hi) { lo -= 1; hi += 1; }
+      s.lo = lo; s.hi = hi;
+      s.y = (v) => PAD + (PH - 2 * PAD) * (1 - (v - lo) / (hi - lo));
+    }
+    for (const s of shown) if (s.pts.length) drawLine(s, svg, 0);
+  } else {
+  // separate lanes share the height left; a measure with nothing in the period shrinks to one line
+  if (elevNote) { cap.textContent = elevNote; body.appendChild(cap); }
+  const EMPTY = 4, GAPL = 24, nData = shown.filter((s) => s.pts.length).length;
+  const LANE = Math.max(30, Math.floor((avail() - AX - 6 - (shown.length - 1) * GAPL - (shown.length - nData) * EMPTY) / Math.max(1, nData)));
+  let y0 = 0;
+  for (const s of shown) { s.top = y0; s.h = s.pts.length ? LANE : EMPTY; y0 += s.h + GAPL; }
+  H = y0 - GAPL + AX + 6;
+  svg = mkSvg();
+  shown.forEach((s) => {
+    const top = s.top, g = sv("g", { transform: `translate(0 ${top})` }, svg);
+    if (!s.pts.length) {
+      const t = sv("text", { x: L, y: -8, class: "glane" }, g);
+      t.textContent = `${s.name} (${s.unit}) `;
+      sv("tspan", { class: "gnodata" }, t).textContent = "· no data in this period";
+      return;
+    }
+    const vals = s.pts.map((p) => p[s.id]);
+    const [lo, hi] = vals.length ? niceTicks(Math.min(...vals), Math.max(...vals)) : [0, 1];
+    s.y = (v) => top + LANE - (v - lo) / (hi - lo) * LANE;
+    // recessive chrome: hairline grid at the two ticks, lane label + unit in secondary ink
+    for (const v of [lo, hi]) {
+      const yy = LANE - (v - lo) / (hi - lo) * LANE;
+      sv("line", { x1: L, x2: W - R, y1: yy, y2: yy, class: "ggrid" }, g);
+      sv("text", { x: L - 6, y: yy + 3.5, class: "gtick", "text-anchor": "end" }, g).textContent = v.toLocaleString();
+    }
+    sv("text", { x: L, y: -8, class: "glane" }, g).textContent = `${s.name} (${s.unit})`;
+    drawLine(s, g, top);
+  });
+  }
+  // shared time axis
+  const axY = H - AX + 4;
+  sv("line", { x1: L, x2: W - R, y1: axY - 4, y2: axY - 4, class: "gaxis" }, svg);
+  const n = Math.max(2, Math.min(6, Math.floor((W - L - R) / 110)));
+  for (let i = 0; i <= n; i++) {
+    const t = a + (b - a) * i / n, span = b - a;
+    const d = new Date(t * 1000);
+    const lbl = span > 2 * 86400 ? `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)} ${pad(d.getUTCHours())}:00`
+      : span > 6 * 3600 ? `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}` : utc(t).slice(0, 5) + (span < 1800 ? utc(t).slice(5) : "");
+    sv("text", { x: x(t), y: axY + 10, class: "gtick", "text-anchor": i === 0 ? "start" : i === n ? "end" : "middle" }, svg).textContent = lbl;
+  }
+  // where the replay is
+  const rl = sv("line", { x1: x(S.replay ?? b), x2: x(S.replay ?? b), y1: 0, y2: axY - 4, class: "greplay",
+    visibility: S.replay != null ? "visible" : "hidden" }, svg);
+  S.gMarker = { line: rl, x };
+  // crosshair: snaps to the nearest packet; one readout lists every shown measure there
+  const hair = sv("line", { y1: 0, y2: axY - 4, class: "ghair", visibility: "hidden" }, svg);
+  const marks = shown.map((s) => sv("circle", { r: 4, class: "gmark", style: `fill:var(${s.color})`, visibility: "hidden" }, svg));
+  const times = rows.filter((r) => shown.some((s) => r[s.id] != null));
+  const hit = sv("rect", { x: L, y: 0, width: W - L - R, height: axY - 4, fill: "transparent", class: "ghit" }, svg);
+  const tip = $("#g-tip");
+  // pointer position → chart units (the svg scales to fit, so convert from screen pixels)
+  const toX = (clientX) => { const rc = svg.getBoundingClientRect(); return (clientX - rc.left) * W / rc.width; };
+  const near = (px) => { const t = a + (px - L) / (W - L - R) * (b - a); let best = null;
+    for (const r of times) if (!best || Math.abs(r.t - t) < Math.abs(best.t - t)) best = r; return best; };
+  hit.onpointermove = (e) => {
+    const rc = svg.getBoundingClientRect(), r = near(toX(e.clientX)); if (!r) return;
+    const xx = x(r.t);
+    hair.setAttribute("x1", xx); hair.setAttribute("x2", xx); hair.setAttribute("visibility", "visible");
+    shown.forEach((s, i) => { const v = r[s.id];
+      marks[i].setAttribute("visibility", v == null ? "hidden" : "visible");
+      if (v != null) { marks[i].setAttribute("cx", xx); marks[i].setAttribute("cy", s.y(v)); } });
+    tip.replaceChildren();
+    const h = document.createElement("div"); h.className = "gtime"; h.textContent = dmyTime(r.t); tip.appendChild(h);
+    for (const s of shown) {
+      const row = document.createElement("div"); row.className = "grow";
+      const k = document.createElement("i"); k.className = "gkey"; k.style.background = `var(${s.color})`;
+      const v = document.createElement("b"); v.textContent = seriesVal(s, r[s.id]);
+      const nm = document.createElement("span"); nm.textContent = s.name;
+      row.append(k, v, nm); tip.appendChild(row);
+    }
+    const ft = document.createElement("div"); ft.className = "gfoot"; ft.textContent = "Click to pick this packet"; tip.appendChild(ft);
+    tip.hidden = false;
+    const br = $("#graphs").getBoundingClientRect();
+    const left = rc.left - br.left + xx * rc.width / W + 14, w = tip.offsetWidth;
+    tip.style.left = (left + w > br.width - 8 ? left - w - 28 : left) + "px";
+    tip.style.top = Math.max(8, e.clientY - br.top - tip.offsetHeight / 2) + "px";
+  };
+  hit.onpointerleave = () => { tip.hidden = true; hair.setAttribute("visibility", "hidden"); marks.forEach((m) => m.setAttribute("visibility", "hidden")); };
+  hit.onclick = (e) => { const r = near(toX(e.clientX)); if (r) pickPacket(r.id, r.lat != null); };
+}
+// the same values as a table (reachable without hovering)
+function renderGraphTable(body, rows, shown) {
+  const t = document.createElement("table"); t.className = "gtable";
+  const hr = t.createTHead().insertRow();
+  for (const h of ["Time (UTC)", ...shown.map((s) => `${s.name} (${s.unit})`)]) { const th = document.createElement("th"); th.textContent = h; hr.appendChild(th); }
+  const tb = t.createTBody();
+  for (const r of rows.filter((r) => shown.some((s) => r[s.id] != null)).reverse()) {
+    const tr = tb.insertRow(); tr.dataset.id = r.id;
+    tr.insertCell().textContent = dmyTime(r.t).replace(" UTC", "");
+    for (const s of shown) tr.insertCell().textContent = niceNum(r[s.id], s.dp);
+  }
+  const keep = body.querySelector(".gtable-wrap")?.scrollTop || 0;
+  const wrap = document.createElement("div"); wrap.className = "gtable-wrap"; wrap.appendChild(t);
+  body.replaceChildren(wrap); wrap.scrollTop = keep;
+}
+// Graphs plot a From/To stretch, so the button only works once one has been Set; Live closes them.
+function syncGraphBtn() {
+  const btn = $("#graphbtn"), on = !!S.win;
+  if (btn.disabled === !on) return;
+  btn.disabled = !on;
+  btn.title = on ? "Graphs for the open station over the From/To period" : "Set a From/To period first to graph it";
+  if (!on && !$("#graphs").hidden) { $("#graphs").hidden = true; $("#g-tip").hidden = true; btn.classList.remove("on"); }
+}
+
+// Until it's been moved or resized: a compact window just above the left end of the replay bar,
+// leaving most of the map in view.
+function placeGraphs() {
+  const g = $("#graphs");
+  if (g.classList.contains("moved")) return;
+  const bar = $(".replay").getBoundingClientRect();
+  const w = Math.min(400, innerWidth - 24), h = Math.min(300, Math.max(200, bar.top - 80));
+  Object.assign(g.style, { width: w + "px", height: h + "px", bottom: "auto",
+    left: Math.max(12, Math.min(innerWidth - w - 12, bar.left)) + "px", top: Math.max(8, bar.top - h - 8) + "px" });
+}
+
 // ---------------------------------------------------------------- render + data
 let pending = false;
 function render() {
@@ -606,6 +887,7 @@ function render() {
     pending = false;
     const pk = visiblePackets(), st = buildStations(pk);
     renderLog(pk, st); renderMap(st); renderTypes(st); renderPanel(st, pk); syncSlider();
+    syncGraphBtn(); renderJourney(); renderGraphs();
   });
 }
 
@@ -655,31 +937,27 @@ async function pollStatus() {
   }
 }
 
-// ---------------------------------------------------------------- movable / resizable station panel
-// Drag any part of the panel that isn't a button, link or the packet list to move it (anywhere in the
-// window, over the log too); drag the bottom-right grip to resize. Double-click the grip to put it back.
-function wirePanelMove() {
-  const pn = $("#panel"), grip = $("#panel-grip");
-  const MINW = 260, MINH = 200;
+// ---------------------------------------------------------------- movable / resizable windows
+// Drag any part that isn't a control (or the `noDrag` areas) to move it anywhere in the window, over
+// the log too; drag the bottom-right grip to resize. Double-click the grip to put it back.
+// The place and size are remembered under `key`.
+function makeMovable(el, grip, key, { noDrag = "", minW = 260, minH = 200, onChange = () => {}, onReset = () => {} } = {}) {
   const clamp = (g) => {
     const W = innerWidth, H = innerHeight;
-    g.w = Math.max(MINW, Math.min(g.w, W - 8)); g.h = Math.max(MINH, Math.min(g.h, H - 8));
+    g.w = Math.max(minW, Math.min(g.w, W - 8)); g.h = Math.max(minH, Math.min(g.h, H - 8));
     g.x = Math.max(4 - g.w + 80, Math.min(g.x, W - 80));   // keep at least 80 px on screen to grab
     g.y = Math.max(0, Math.min(g.y, H - 40));
     return g;
   };
   const apply = (g) => {
-    pn.classList.add("moved");
-    Object.assign(pn.style, { left: g.x + "px", top: g.y + "px", width: g.w + "px", height: g.h + "px" });
+    el.classList.add("moved");
+    Object.assign(el.style, { left: g.x + "px", top: g.y + "px", width: g.w + "px", height: g.h + "px", bottom: "auto" });
   };
-  const save = (g) => localStorage.setItem("panelBox", JSON.stringify(g));
-  const current = () => { const r = pn.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
-  const saved = JSON.parse(localStorage.getItem("panelBox") || "null");
-  if (saved) apply(clamp(saved));
-  window.addEventListener("resize", () => {
-    const g = JSON.parse(localStorage.getItem("panelBox") || "null");
-    if (g && pn.classList.contains("moved")) apply(clamp(g));
-  });
+  const saved = () => JSON.parse(localStorage.getItem(key) || "null");
+  const save = (g) => localStorage.setItem(key, JSON.stringify(g));
+  const current = () => { const r = el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
+  if (saved()) apply(clamp(saved()));
+  window.addEventListener("resize", () => { const g = saved(); if (g && el.classList.contains("moved")) { apply(clamp(g)); onChange(); } });
 
   const track = (e, onMove) => {
     e.preventDefault();
@@ -687,18 +965,19 @@ function wirePanelMove() {
     let started = false;
     const move = (ev) => {
       const dx = ev.clientX - x0, dy = ev.clientY - y0;
-      if (!started) { if (Math.abs(dx) + Math.abs(dy) < 4) return; started = true; pn.classList.add("dragging"); }
+      if (!started) { if (Math.abs(dx) + Math.abs(dy) < 4) return; started = true; el.classList.add("dragging"); }
       apply(clamp(onMove({ ...g0 }, dx, dy)));
+      onChange(true);
     };
     const up = () => {
       removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", up);
-      pn.classList.remove("dragging");
-      if (started) save(current());
+      el.classList.remove("dragging");
+      if (started) { save(current()); onChange(); }
     };
     addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", up);
   };
-  pn.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || e.target.closest(".hist, button, a, input, select, .grip")) return;
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button, a, input, select, label, .grip" + (noDrag ? ", " + noDrag : ""))) return;
     track(e, (g, dx, dy) => { g.x += dx; g.y += dy; return g; });
   });
   grip.addEventListener("pointerdown", (e) => {
@@ -707,9 +986,18 @@ function wirePanelMove() {
     track(e, (g, dx, dy) => { g.w += dx; g.h += dy; return g; });
   });
   grip.ondblclick = () => {
-    localStorage.removeItem("panelBox"); pn.classList.remove("moved");
-    for (const k of ["left", "top", "width", "height"]) pn.style.removeProperty(k);
+    localStorage.removeItem(key); el.classList.remove("moved");
+    for (const k of ["left", "top", "width", "height", "bottom"]) el.style.removeProperty(k);
+    onReset(); onChange();
   };
+  return { saved };
+}
+function wirePanelMove() {
+  // by default the panel stops just above the replay bar, however tall that bar is
+  const rp = $(".replay"), mp = $(".mappane");
+  const fit = () => mp.style.setProperty("--replay-clear", (mp.getBoundingClientRect().bottom - rp.getBoundingClientRect().top + 10) + "px");
+  new ResizeObserver(fit).observe(rp); addEventListener("resize", fit); fit();
+  makeMovable($("#panel"), $("#panel-grip"), "panelBox", { noDrag: ".hist" });
 }
 
 // ---------------------------------------------------------------- events
@@ -804,6 +1092,33 @@ function wire() {
     localStorage.setItem("leftPane", setLeft(cur + (e.key === "ArrowRight" ? 40 : -40))); refreshMap();
   };
   window.addEventListener("resize", () => { const s = +localStorage.getItem("leftPane"); if (s) setLeft(s); refreshMap(); });
+  // pin / auto-hide the log pane: unpinned, the map takes the whole width and the pane slides out over
+  // it while the mouse is at the left edge or on the pane, then slides away again
+  const pane = $(".logpane"), pin = $("#pinbtn"), edge = $("#logedge");
+  let hideTimer = null;
+  const peek = (on) => {
+    clearTimeout(hideTimer);
+    if (on) { pane.classList.add("peek"); return; }
+    hideTimer = setTimeout(() => {
+      // stay out while typing a message or with a list open in the pane
+      if (pane.matches(":hover") || pane.contains(document.activeElement) && document.activeElement.matches("input, select, textarea")) return;
+      pane.classList.remove("peek");
+    }, 400);
+  };
+  const setPinned = (on) => {
+    document.body.classList.toggle("logauto", !on);
+    pin.setAttribute("aria-pressed", String(on));
+    pin.title = on ? "Unpin: hide the log at the left edge (it slides out when the mouse is there)" : "Pin the log open";
+    pane.classList.remove("peek");
+    localStorage.setItem("logPinned", on ? "1" : "0");
+    refreshMap();
+  };
+  setPinned(localStorage.getItem("logPinned") !== "0");
+  pin.onclick = () => setPinned(!pin.matches("[aria-pressed=true]"));
+  edge.onpointerenter = () => peek(true);
+  pane.onpointerenter = () => { if (document.body.classList.contains("logauto")) peek(true); };
+  pane.onpointerleave = () => { if (document.body.classList.contains("logauto")) peek(false); };
+  pane.addEventListener("focusout", () => { if (document.body.classList.contains("logauto")) peek(false); });
   // settings
   $("#gear").onclick = () => openSettings(false);
   $("#settings").onsubmit = saveSettings;
@@ -834,6 +1149,26 @@ function wire() {
   };
   $("#panel-close").onclick = () => { S.sel = null; S.selPacket = null; render(); };
   wirePanelMove();
+  // graphs pop-over
+  const showGraphs = (on) => { $("#graphs").hidden = !on; $("#graphbtn").classList.toggle("on", on); S.gKey = null;
+    if (!on) $("#g-tip").hidden = true; render(); };
+  makeMovable($("#graphs"), $("#g-grip"), "graphBox", { noDrag: ".gbody", minW: 300, minH: 180,
+    onChange: (live) => { $("#g-tip").hidden = true; if (!live) render(); }, onReset: placeGraphs });
+  $("#graphbtn").onclick = () => { if (S.win) showGraphs($("#graphs").hidden); };
+  $("#g-close").onclick = () => showGraphs(false);
+  $("#g-toggles").onchange = (e) => { const id = e.target.dataset.s; if (!id) return;
+    S.gShow[id] = e.target.checked; localStorage.setItem("graphShow", JSON.stringify(S.gShow)); render(); };
+  $("#g-table").onclick = () => { S.gTable = !S.gTable; $("#g-table").setAttribute("aria-pressed", String(S.gTable));
+    $("#g-table").textContent = S.gTable ? "Graphs" : "Table"; $("#g-tip").hidden = true; render(); };
+  // overlay (default) or separate lanes; the button names the other view
+  S.gMode = localStorage.getItem("graphMode") || "overlay";
+  const syncMode = () => { $("#g-mode").textContent = S.gMode === "lanes" ? "Overlay" : "Separate"; };
+  syncMode();
+  $("#g-mode").onclick = () => { S.gMode = S.gMode === "lanes" ? "overlay" : "lanes"; localStorage.setItem("graphMode", S.gMode);
+    syncMode(); $("#g-tip").hidden = true; render(); };
+  $("#g-body").onclick = (e) => { const tr = e.target.closest("tr[data-id]"); if (tr) pickPacket(+tr.dataset.id, true); };
+  addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#graphs").hidden && $("#modal").hidden) showGraphs(false); });
+  addEventListener("resize", () => { if (!$("#graphs").hidden) { S.gKey = null; render(); } });
   const slider = $("#slider");
   const setReplay = (t) => { const [a, b] = range(); S.replay = t >= b ? null : Math.max(a, t); render(); };
   let fineActive = false;

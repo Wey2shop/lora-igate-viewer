@@ -117,12 +117,21 @@ Click **Save** and you're running.
   corner to resize it. Double-click that corner to put it back.
 - **Map key:** tick station types on/off, "only moving", "only mine", coverage and distance rings. Click **Map key ▾** to tuck it away.
 - **Divider:** drag the bar between the log and the map to resize. Double-click it to reset.
+- **Pin / auto-hide the log:** the pin at the right of the log tabs unpins the log so the map
+  fills the window; move the mouse to the left edge and the log slides out, then away again.
 - **Replay:** drag the slider or press ▶ to play back the period; **Live** returns to now.
   Hold **Shift** while dragging for fine control (a tenth of the speed). With the slider
   selected, ← → step through time, and Shift + ← → take smaller steps.
   To look at a set stretch of time, fill in **From** and **To** (UTC) under the slider and
   press **Set**: the log, map and replay then cover just that range. **Live** clears it.
   Shortcut: click a track dot to copy its time, then click **From** or **To** to paste it.
+  With a station open, **Journey** shows how far it travelled in the period, and (once a From/To
+  period is Set) the graph button opens a small window, which you can drag anywhere and resize
+  from its bottom-right corner (double-click the corner to reset), with elevation, speed, distance from your iGate, RSSI and SNR overlaid on one timeline
+  (each line scaled to its own range, so their shapes compare). Tick each on or off, hover for
+  the values, click to jump to that packet, or switch to **Separate** lanes or a **Table**.
+  Elevation is the ground height at each position, from [Open-Meteo](https://open-meteo.com/)
+  (Copernicus DEM): only the coordinates are sent, and each place is looked up once and saved.
 - **What loads:** everything your iGate heard, your own callsign and every moving station
   (people, vehicles, bikes, boats) always load in full. For fixed stations (iGates, digis,
   weather, homes), back-to-back identical beacons are folded to the first and latest, so long

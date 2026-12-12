@@ -758,18 +758,23 @@ class Handler(BaseHTTPRequestHandler):
                 hours = float(q.get("hours", 24))
                 after = int(q.get("after", 0))
                 since = time.time() - hours * 3600 if hours > 0 else 0
+                # a From/To range from the replay bar overrides "hours"
+                if "from" in q:
+                    since = float(q["from"])
+                until = float(q.get("to", 0)) or 1e12
                 # Apply the area radius to what's already stored too (as the APRS-IS r/ filter does for
                 # new packets): hide internet stations whose every position in this window is outside
                 # it. Mine, messages to me, and anything my iGate heard or gated always show.
                 mine = G["prefix"] + "%" if G["prefix"] else "\x00"
                 data = rows(f"""SELECT {','.join(COLS)} FROM packets
-                                WHERE epoch>=? AND id>?
+                                WHERE epoch>=? AND epoch<=? AND id>?
                                   AND NOT (source='net' AND IFNULL(gate,'')<>? AND src NOT LIKE ?
                                            AND IFNULL(addressee,'') NOT LIKE ?
-                                           AND src IN (SELECT src FROM packets WHERE source='net' AND epoch>=?
+                                           AND src IN (SELECT src FROM packets WHERE source='net'
+                                                       AND epoch>=? AND epoch<=?
                                                        GROUP BY src HAVING MIN(km) > ?))
                                 ORDER BY epoch DESC LIMIT 15000""",
-                            (since, after, G["igate"] or "\x00", mine, mine, since,
+                            (since, until, after, G["igate"] or "\x00", mine, mine, since, until,
                              float(CFG["aprs_is_radius_km"])))
                 return self.json(data[::-1])
             if u.path == "/api/messages":

@@ -9,6 +9,8 @@ const S = {
   layers: { mine: true, lora: true, coverage: false, rings: true },
   covDays: 30, coverage: [],
   msgs: [], peer: null,
+  win: null,               // [from, to] epoch seconds when a From/To range is set
+  gen: 0, loading: false,  // packet-load generation, so stale polls are dropped
 };
 const TOKEN = document.querySelector('meta[name="viewer-token"]').content;
 const post = (path, body) => fetch(path, {
@@ -62,7 +64,9 @@ function howHeard(p) {
 }
 
 // ---------------------------------------------------------------- derived data
-const upTo = () => S.replay ?? S.now;
+// With a From/To range set, its end stands in for "now".
+const endT = () => S.win ? S.win[1] : S.now;
+const upTo = () => S.replay ?? endT();
 const isMine = (call) => !!S.cfg?.callsign && call.toUpperCase().split("-")[0] === S.cfg.callsign;
 
 function visiblePackets() {
@@ -94,8 +98,9 @@ function buildStations(pk) {
     if (p.rssi != null && (s.best == null || p.rssi > s.best)) s.best = p.rssi;
     if (p.lat != null) {
       s.pos = p;
+      // one point per place: repeats at the same spot keep the newest packet
       const t = s.track[s.track.length - 1];
-      if (!t || t[0] !== p.lat || t[1] !== p.lon) s.track.push([p.lat, p.lon]);
+      if (t && t.lat === p.lat && t.lon === p.lon) s.track[s.track.length - 1] = p; else s.track.push(p);
     }
   }
   for (const s of m.values()) s.cat = isMine(s.call) ? "mine" : s.lora ? "lora" : "other";
@@ -210,16 +215,20 @@ function renderMap(stations) {
     seen.add(s.call);
     const age = t - s.last.epoch, op = age < 3600 ? 1 : age < 6 * 3600 ? 0.7 : 0.45;
     const col = css("--" + s.cat), sel = S.sel === s.call;
-    const key = [s.pos.symbol_table, s.pos.symbol, s.cat, sel, op].join("|");
+    // a picked packet (log row, history row or track dot) moves the selected station's icon there
+    const picked = sel && S.selPacket != null ? s.track.find((p) => p.id === S.selPacket) ||
+      (() => { const p = S.packets.find((x) => x.id === S.selPacket); return p && p.src === s.call && p.lat != null && p.epoch <= t ? p : null; })() : null;
+    const at = picked || s.pos;
+    const key = [at.symbol_table, at.symbol, s.cat, sel, op].join("|");
     let mk = markers.get(s.call);
     if (!mk) {
-      mk = L.marker([s.pos.lat, s.pos.lon], { icon: symIcon(s.pos.symbol_table, s.pos.symbol, s.cat, sel, op) })
+      mk = L.marker([at.lat, at.lon], { icon: symIcon(at.symbol_table, at.symbol, s.cat, sel, op) })
         .on("click", () => select(s.call)).addTo(map);
       mk._key = key;
       markers.set(s.call, mk);
     } else {
-      mk.setLatLng([s.pos.lat, s.pos.lon]);
-      if (mk._key !== key) { mk.setIcon(symIcon(s.pos.symbol_table, s.pos.symbol, s.cat, sel, op)); mk._key = key; }
+      mk.setLatLng([at.lat, at.lon]);
+      if (mk._key !== key) { mk.setIcon(symIcon(at.symbol_table, at.symbol, s.cat, sel, op)); mk._key = key; }
       if (!map.hasLayer(mk)) mk.addTo(map);
     }
     mk.setZIndexOffset(sel ? 900 : s.cat === "mine" ? 800 : s.cat === "lora" ? 400 : 0);
@@ -227,7 +236,18 @@ function renderMap(stations) {
     if (wantLabel && !mk.getTooltip()) mk.bindTooltip(s.call, { permanent: true, direction: "right", offset: [12, 0], className: `lbl ${s.cat}` });
     if (!wantLabel && mk.getTooltip()) mk.unbindTooltip();
     if ((sel || s.cat === "mine") && s.track.length > 1)
-      L.polyline(s.track, { color: col, weight: 2, opacity: 0.8 }).addTo(tracks);
+      L.polyline(s.track.map((p) => [p.lat, p.lon]), { color: col, weight: 2, opacity: 0.8, interactive: false }).addTo(tracks);
+    // the open station: a clickable dot on every place it reported, tied to that packet in the log
+    if (sel && s.track.length > 1) {
+      for (const p of s.track.slice(-2000)) {
+        const on = p === picked;
+        L.circleMarker([p.lat, p.lon], { radius: on ? 6 : 4, color: on ? css("--ink") : "#fff", weight: on ? 2 : 1.5,
+          fillColor: col, fillOpacity: 1 })
+          .bindTooltip(`${fullTime(p.epoch)}`, { direction: "top", offset: [0, -4] })
+          .on("click", () => pickPacket(p.id))
+          .addTo(tracks);
+      }
+    }
   }
   for (const [call, mk] of markers) if (!seen.has(call) && map.hasLayer(mk)) map.removeLayer(mk);
 }
@@ -324,6 +344,8 @@ function renderPanel(stations, pk) {
   const last = s.last, pos = s.pos;
   const dev = device(last.dest);
   const comment = [...hist].find((p) => p.lat != null)?.english.match(/“(.*)”$/)?.[1];
+  const oldHist = $("#panel-body .hist"), keepScroll = oldHist && panel.dataset.call === s.call ? oldHist.scrollTop : 0;
+  panel.dataset.call = s.call;
   $("#panel-body").innerHTML = `
     <div class="ph">${pos && pos.symbol ? `<span class="sym inline">${symbolHtml(pos.symbol_table, pos.symbol)}</span>` : ""}${esc(s.call)}<span class="badge ${s.cat}">${catName}</span></div>
     ${dev ? `<div class="via">${esc(dev)}</div>` : ""}
@@ -335,13 +357,30 @@ function renderPanel(stations, pk) {
     </div>
     ${comment ? `<div class="comment">“${esc(comment)}”</div>` : ""}
     <div class="hist">${hist.slice(0, 300).map((p) => `
-      <div class="hrow" data-id="${p.id}">
+      <div class="hrow${p.id === S.selPacket ? " sel" : ""}${p.lat != null ? " haspos" : ""}" data-id="${p.id}">
         <div class="hm"><span>${fullTime(p.epoch)}</span><span>${esc(ago(upTo() - p.epoch))}</span></div>
         <div>${esc(p.english)}</div>
         ${p.source === "rf" ? `<div class="hsig">${signal(p)}</div>` : `<div class="via">${esc(howHeard(p))}</div>`}
         <div class="raw">${esc(p.raw)}</div></div>`).join("")}</div>
     <div class="links"><button type="button" class="btn2" data-msg="${esc(s.call)}">✉ Message ${esc(s.call)}</button>
       <a href="https://aprs.fi/#!call=a%2F${encodeURIComponent(s.call)}" target="_blank" rel="noopener">Open on aprs.fi</a></div>`;
+  // re-rendering every few seconds mustn't throw the history list back to the top
+  const h = $("#panel-body .hist");
+  h.scrollTop = keepScroll;
+  if (S.scrollToPick) {
+    S.scrollToPick = false;
+    h.querySelector(".hrow.sel")?.scrollIntoView({ block: "nearest" });
+    $("#log .row.sel")?.scrollIntoView({ block: "nearest" });
+  }
+}
+
+// a packet picked on the map's track dots or in the station's history: highlight it everywhere,
+// move the station's icon to where it was
+function pickPacket(id, fly = false) {
+  S.selPacket = id; S.scrollToPick = true;
+  const p = S.packets.find((x) => x.id === id);
+  if (fly && p && p.lat != null) flyVisible(p.lat, p.lon, 13);
+  render();
 }
 
 // ---------------------------------------------------------------- messaging
@@ -472,7 +511,14 @@ async function testIgate() {
 // fly so the point lands in the part of the map the station panel doesn't cover
 function flyVisible(lat, lon, minZoom) {
   const z = Math.max(map.getZoom(), minZoom);
-  const shift = $("#panel").hidden ? 0 : 190;
+  // nudge the point away from wherever the (movable) panel sits over the map
+  let shift = 0;
+  const pn = $("#panel");
+  if (!pn.hidden) {
+    const m = map.getContainer().getBoundingClientRect(), r = pn.getBoundingClientRect();
+    const overlap = Math.max(0, Math.min(r.right, m.right) - Math.max(r.left, m.left));
+    if (overlap > 0) shift = (r.left + r.width / 2 < m.left + m.width / 2 ? 1 : -1) * overlap / 2;
+  }
   const c = map.unproject(map.project([lat, lon], z).subtract([shift, 0]), z);
   map.flyTo(c, z, { duration: 0.6 });
 }
@@ -489,6 +535,7 @@ function select(call, packetId = null, fly = true) {
 
 // ---------------------------------------------------------------- replay
 function range() {
+  if (S.win) return S.win;
   const end = S.now;
   const start = S.hours > 0 ? end - S.hours * 3600 : (S.packets[0]?.epoch ?? end - 3600);
   return [start, end];
@@ -497,11 +544,18 @@ const SMAX = 100000;          // slider resolution (fine enough for second-level
 const FINE = 0.1;             // Shift-drag moves at a tenth of normal speed
 function syncSlider() {
   const [a, b] = range();
-  const fine = $(".replay").classList.contains("fine") ? " · fine" : "";
-  if (S.replay == null) { $("#slider").value = SMAX; $("#replay-time").textContent = fine ? "Live · fine" : "Drag to replay · Shift = fine"; }
-  else { $("#slider").value = Math.round(((S.replay - a) / (b - a)) * SMAX); $("#replay-time").textContent = fullTime(S.replay) + fine; }
-  $("#live").classList.toggle("on", S.replay == null);
+  // no time label on the bar (the log and panel show times); hovering the slider shows it
+  const sl = $("#slider");
+  sl.value = S.replay == null ? SMAX : Math.round(((S.replay - a) / (b - a)) * SMAX);
+  sl.title = (S.replay == null ? (S.win ? fullTime(S.win[1]) : "Live") : fullTime(S.replay)) +
+    "\nDrag to replay · hold Shift while dragging for fine control";
+  $("#live").classList.toggle("on", S.replay == null && !S.win);
 }
+
+// From/To boxes hold UTC times (like the rest of the app) as "YYYY-MM-DDTHH:MM"
+const toInput = (e) => new Date(e * 1000).toISOString().slice(0, 16);
+const fromInput = (v) => v ? Date.parse(v + ":00Z") / 1000 : NaN;
+const winQuery = () => S.win ? `from=${Math.floor(S.win[0])}&to=${Math.ceil(S.win[1])}` : `hours=${S.hours}`;
 let playTimer = null;
 function stopPlay() { clearInterval(playTimer); playTimer = null; $("#play").textContent = "▶"; }
 
@@ -518,20 +572,30 @@ function render() {
 }
 
 async function loadAll() {
-  S.packets = await api(`/api/packets?hours=${S.hours}`);
-  S.lastId = S.packets.reduce((m, p) => Math.max(m, p.id), 0);
+  // a poll still in flight from the old period must not merge into the new one
+  const gen = ++S.gen;
+  S.loading = true;
+  try {
+    const pk = await api(`/api/packets?${winQuery()}`);
+    if (gen !== S.gen) return;
+    S.packets = pk;
+    S.lastId = S.packets.reduce((m, p) => Math.max(m, p.id), 0);
+  } finally { if (gen === S.gen) S.loading = false; }
   render();
 }
 async function pollPackets() {
   try {
-    const add = await api(`/api/packets?hours=${S.hours}&after=${S.lastId}`);
+    S.now = Date.now() / 1000;
+    if (S.loading || (S.win && S.win[1] < S.now - 60)) return;   // a range wholly in the past gets nothing new
+    const gen = S.gen;
+    const add = await api(`/api/packets?${winQuery()}&after=${S.lastId}`);
+    if (gen !== S.gen || S.loading) return;
     if (add.length) {
       S.packets.push(...add);
       S.packets.sort((a, b) => a.epoch - b.epoch || a.id - b.id);
       S.lastId = Math.max(S.lastId, ...add.map((p) => p.id));
-      if (S.hours > 0) { const cut = S.now - S.hours * 3600; S.packets = S.packets.filter((p) => p.epoch >= cut); }
+      if (S.hours > 0 && !S.win) { const cut = S.now - S.hours * 3600; S.packets = S.packets.filter((p) => p.epoch >= cut); }
     }
-    S.now = Date.now() / 1000;
     if (add.length || S.replay == null) render();
   } catch (e) { /* server restarting */ }
 }
@@ -553,9 +617,81 @@ async function pollStatus() {
   }
 }
 
+// ---------------------------------------------------------------- movable / resizable station panel
+// Drag any part of the panel that isn't a button, link or the packet list to move it (anywhere in the
+// window, over the log too); drag the bottom-right grip to resize. Double-click the grip to put it back.
+function wirePanelMove() {
+  const pn = $("#panel"), grip = $("#panel-grip");
+  const MINW = 260, MINH = 200;
+  const clamp = (g) => {
+    const W = innerWidth, H = innerHeight;
+    g.w = Math.max(MINW, Math.min(g.w, W - 8)); g.h = Math.max(MINH, Math.min(g.h, H - 8));
+    g.x = Math.max(4 - g.w + 80, Math.min(g.x, W - 80));   // keep at least 80 px on screen to grab
+    g.y = Math.max(0, Math.min(g.y, H - 40));
+    return g;
+  };
+  const apply = (g) => {
+    pn.classList.add("moved");
+    Object.assign(pn.style, { left: g.x + "px", top: g.y + "px", width: g.w + "px", height: g.h + "px" });
+  };
+  const save = (g) => localStorage.setItem("panelBox", JSON.stringify(g));
+  const current = () => { const r = pn.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
+  const saved = JSON.parse(localStorage.getItem("panelBox") || "null");
+  if (saved) apply(clamp(saved));
+  window.addEventListener("resize", () => {
+    const g = JSON.parse(localStorage.getItem("panelBox") || "null");
+    if (g && pn.classList.contains("moved")) apply(clamp(g));
+  });
+
+  const track = (e, onMove) => {
+    e.preventDefault();
+    const g0 = current(), x0 = e.clientX, y0 = e.clientY;
+    let started = false;
+    const move = (ev) => {
+      const dx = ev.clientX - x0, dy = ev.clientY - y0;
+      if (!started) { if (Math.abs(dx) + Math.abs(dy) < 4) return; started = true; pn.classList.add("dragging"); }
+      apply(clamp(onMove({ ...g0 }, dx, dy)));
+    };
+    const up = () => {
+      removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", up);
+      pn.classList.remove("dragging");
+      if (started) save(current());
+    };
+    addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", up);
+  };
+  pn.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(".hist, button, a, input, select, .grip")) return;
+    track(e, (g, dx, dy) => { g.x += dx; g.y += dy; return g; });
+  });
+  grip.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    track(e, (g, dx, dy) => { g.w += dx; g.h += dy; return g; });
+  });
+  grip.ondblclick = () => {
+    localStorage.removeItem("panelBox"); pn.classList.remove("moved");
+    for (const k of ["left", "top", "width", "height"]) pn.style.removeProperty(k);
+  };
+}
+
 // ---------------------------------------------------------------- events
 function wire() {
-  $("#range").onchange = (e) => { S.hours = +e.target.value; S.replay = null; stopPlay(); loadAll(); };
+  $("#range").onchange = (e) => { S.hours = +e.target.value; S.replay = null; stopPlay(); clearWin(); loadAll(); };
+  // From/To range: Set loads just that stretch of time; Live goes back to the normal view
+  const wf = $("#win-from"), wt = $("#win-to");
+  const clearWin = () => { S.win = null; wf.value = wt.value = ""; wf.classList.remove("bad"); wt.classList.remove("bad"); $("#win-err").textContent = ""; };
+  const prefill = () => { if (!wf.value && !wt.value) { const [a, b] = range(); wf.value = toInput(a); wt.value = toInput(b); } };
+  wf.onfocus = wt.onfocus = prefill;
+  $("#winform").onsubmit = (e) => {
+    e.preventDefault();
+    prefill();
+    const a = fromInput(wf.value), b = fromInput(wt.value);
+    wf.classList.toggle("bad", isNaN(a)); wt.classList.toggle("bad", isNaN(b) || (!isNaN(a) && b <= a));
+    if (isNaN(a) || isNaN(b) || b <= a) { $("#win-err").textContent = isNaN(a) || isNaN(b) ? "Enter both times" : "To must be after From"; return; }
+    $("#win-err").textContent = "";
+    stopPlay(); S.replay = null; S.win = [a, b + 59];   // To is inclusive of its whole minute
+    loadAll();
+  };
   $("#search").oninput = (e) => { S.search = e.target.value.trim().toUpperCase(); render(); };
   document.querySelectorAll(".tab").forEach((b) => b.onclick = () => {
     document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("on", x === b));
@@ -648,10 +784,10 @@ function wire() {
   $("#panel-body").onclick = (e) => {
     const m = e.target.closest("[data-msg]"); if (m) return openChat(m.dataset.msg);
     const r = e.target.closest(".hrow"); if (!r) return;
-    const p = S.packets.find((x) => x.id === +r.dataset.id);
-    if (p && p.lat != null) { S.selPacket = p.id; flyVisible(p.lat, p.lon, 13); render(); }
+    pickPacket(+r.dataset.id, true);
   };
   $("#panel-close").onclick = () => { S.sel = null; S.selPacket = null; render(); };
+  wirePanelMove();
   const slider = $("#slider");
   const setReplay = (t) => { const [a, b] = range(); S.replay = t >= b ? null : Math.max(a, t); render(); };
   let fineActive = false;
@@ -686,7 +822,7 @@ function wire() {
     const [a, b] = range(), step = (b - a) * (e.shiftKey ? 0.001 : 0.01) * (e.key === "ArrowRight" ? 1 : -1);
     setReplay((S.replay ?? b) + step);
   };
-  $("#live").onclick = () => { stopPlay(); S.replay = null; render(); };
+  $("#live").onclick = () => { stopPlay(); S.replay = null; if (S.win) { clearWin(); loadAll(); } else render(); };
   $("#play").onclick = () => {
     if (playTimer) return stopPlay();
     const [a, b] = range();

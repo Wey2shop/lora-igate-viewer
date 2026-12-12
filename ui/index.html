@@ -96,13 +96,22 @@
     <aside id="panel" class="panel card" hidden>
       <button class="x" id="panel-close" aria-label="Close">×</button>
       <div id="panel-body"></div>
+      <div class="grip" id="panel-grip" title="Drag to resize · double-click to reset"></div>
     </aside>
 
     <div class="replay card">
-      <button id="play" class="iconbtn" aria-label="Play">▶</button>
-      <input type="range" id="slider" min="0" max="100000" value="100000" step="1" aria-label="Replay time" title="Drag to replay · hold Shift while dragging for fine control">
-      <span id="replay-time" class="rt">Live</span>
-      <button id="live" class="livebtn on">Live</button>
+      <div class="rrow">
+        <button id="play" class="iconbtn" aria-label="Play">▶</button>
+        <input type="range" id="slider" min="0" max="100000" value="100000" step="1" aria-label="Replay time" title="Drag to replay · hold Shift while dragging for fine control">
+        <button id="live" class="livebtn on" title="Back to live (clears the From/To range)">Live</button>
+      </div>
+      <form id="winform" class="rrow win" autocomplete="off">
+        <label>From <input type="datetime-local" id="win-from" aria-label="From (UTC)"></label>
+        <label>To <input type="datetime-local" id="win-to" aria-label="To (UTC)"></label>
+        <span class="utc">UTC</span>
+        <button type="submit" class="btn2" id="win-set" title="Show and replay only this stretch of time">Set</button>
+        <span id="win-err" class="err"></span>
+      </form>
     </div>
   </section>
 </main>

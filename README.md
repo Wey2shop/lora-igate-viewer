@@ -110,11 +110,18 @@ Click **Save** and you're running.
 - **Top bar:** green dots show the iGate and APRS-IS are connected. Hover them for details. Pick how much history to show (last hour to everything).
 - **Log (left):** newest first. **All** or **Heard by my iGate**. Click a line to jump to that packet on the map.
 - **Map (right):** click a station for its panel: last heard, distance, best signal, every packet with signal bars, and a **Message** button.
+  While a station is open, its track has a dot at every place it reported. Click a dot, or a
+  packet in the panel or log, to move the station's icon to where it was then and highlight
+  that packet. Click the icon to return it to the latest position.
+  Drag the panel by its top to move it anywhere (over the log too), and drag its bottom-right
+  corner to resize it. Double-click that corner to put it back.
 - **Map key:** tick station types on/off, "only moving", "only mine", coverage and distance rings. Click **Map key ▾** to tuck it away.
 - **Divider:** drag the bar between the log and the map to resize. Double-click it to reset.
 - **Replay:** drag the slider or press ▶ to play back the period; **Live** returns to now.
   Hold **Shift** while dragging for fine control (a tenth of the speed). With the slider
   selected, ← → step through time, and Shift + ← → take smaller steps.
+  To look at a set stretch of time, fill in **From** and **To** (UTC) under the slider and
+  press **Set**: the log, map and replay then cover just that range. **Live** clears it.
 - **One copy at a time:** opening the app while it's already running brings the existing
   window to the front instead of starting a second copy.
 - **Messages tab:** conversations on the left, chat on the right. Ticks show *Sent*, *✓ Delivered* (the other station acknowledged) or *No acknowledgement*, with **Try again**. Messages are limited to 67 characters (APRS standard).

@@ -111,6 +111,7 @@
         <span class="utc">UTC</span>
         <button type="submit" class="btn2" id="win-set" title="Show and replay only this stretch of time">Set</button>
         <span id="win-err" class="err"></span>
+        <span id="win-note" class="note"></span>
       </form>
     </div>
   </section>
@@ -175,6 +176,18 @@
         <label class="check"><input type="checkbox" name="start_with_windows"> Start automatically when I sign in to Windows</label>
         <label class="check indent"><input type="checkbox" name="start_minimised"> Start minimised to the taskbar</label>
         <small class="hint" id="startup-note">Keeps your packet history complete, since the iGate only holds its last 10 packets.</small>
+      </fieldset>
+      <fieldset>
+        <legend><span class="step">6</span> Appearance</legend>
+        <div class="grid2">
+          <label>Theme
+            <select name="theme" id="theme">
+              <option value="system">Match Windows</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
       </fieldset>
       <details>
         <summary>Advanced</summary>

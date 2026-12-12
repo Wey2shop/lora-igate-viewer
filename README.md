@@ -122,6 +122,12 @@ Click **Save** and you're running.
   selected, ← → step through time, and Shift + ← → take smaller steps.
   To look at a set stretch of time, fill in **From** and **To** (UTC) under the slider and
   press **Set**: the log, map and replay then cover just that range. **Live** clears it.
+  Shortcut: click a track dot to copy its time, then click **From** or **To** to paste it.
+- **What loads:** everything your iGate heard, your own callsign and every moving station
+  (people, vehicles, bikes, boats) always load in full. For fixed stations (iGates, digis,
+  weather, homes), back-to-back identical beacons are folded to the first and latest, so long
+  periods stay quick. Nothing is deleted: the station panel shows the true packet count.
+- **Theme:** Settings → Appearance: Match Windows, Light or Dark.
 - **One copy at a time:** opening the app while it's already running brings the existing
   window to the front instead of starting a second copy.
 - **Messages tab:** conversations on the left, chat on the right. Ticks show *Sent*, *✓ Delivered* (the other station acknowledged) or *No acknowledgement*, with **Try again**. Messages are limited to 67 characters (APRS standard).

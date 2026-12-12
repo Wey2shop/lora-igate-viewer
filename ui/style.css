@@ -1,49 +1,28 @@
-:root {
-  color-scheme: light;
-  --bg: #f4f5f7;
-  --panel: #ffffff;
-  --panel-2: #f6f7f9;
-  --ink: #191919;
-  --ink-2: #5c5c5c;
-  --ink-3: #8a8a8a;
-  --rule: #e3e5e8;
-  --hover: rgba(0,0,0,.04);
-  --sel: #e8f1fc;
-  --accent: #257de0;
-  --mine: #257de0;
-  --lora: #f47230;
-  --other: #00b894;
-  --cov: #6a4ce2;
-  --good: #0a8a24;
-  --warn: #c27c00;
-  --bad: #d64545;
-  --bar-off: #d9dce1;
-  --top: #1f2a37;
+/* Colours: light-dark(light, dark). Settings → Theme picks which: data-theme on <html> is
+   light, dark, or system (follow Windows). */
+:root { color-scheme: light dark;
+  --bg: light-dark(#f4f5f7, #111315);
+  --panel: light-dark(#ffffff, #1a1d21);
+  --panel-2: light-dark(#f6f7f9, #22262b);
+  --ink: light-dark(#191919, #eceff2);
+  --ink-2: light-dark(#5c5c5c, #a3aab3);
+  --ink-3: light-dark(#8a8a8a, #7b838c);
+  --rule: light-dark(#e3e5e8, #2c3138);
+  --hover: light-dark(rgba(0,0,0,.04), rgba(255,255,255,.05));
+  --sel: light-dark(#e8f1fc, #1d3350);
+  --accent: light-dark(#257de0, #338ced);
+  --mine: light-dark(#257de0, #338ced);
+  --lora: light-dark(#f47230, #e76624);
+  --other: light-dark(#00b894, #00a888);
+  --cov: light-dark(#6a4ce2, #9887ef);
+  --good: light-dark(#0a8a24, #3cc35a);
+  --warn: light-dark(#c27c00, #e2a326);
+  --bad: light-dark(#d64545, #eb6263);
+  --bar-off: light-dark(#d9dce1, #3a4048);
+  --top: light-dark(#1f2a37, #0c0e10);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg: #111315;
-    --panel: #1a1d21;
-    --panel-2: #22262b;
-    --ink: #eceff2;
-    --ink-2: #a3aab3;
-    --ink-3: #7b838c;
-    --rule: #2c3138;
-    --hover: rgba(255,255,255,.05);
-    --sel: #1d3350;
-    --accent: #338ced;
-    --mine: #338ced;
-    --lora: #e76624;
-    --other: #00a888;
-    --cov: #9887ef;
-    --good: #3cc35a;
-    --warn: #e2a326;
-    --bad: #eb6263;
-    --bar-off: #3a4048;
-    --top: #0c0e10;
-  }
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
@@ -159,6 +138,7 @@ body.resizing #map { pointer-events: none; }
 .facts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px 12px; margin: 10px 0; }
 .facts div { font-size: 12px; color: var(--ink-2); }
 .facts b { display: block; font-size: 14px; color: var(--ink); font-weight: 600; }
+.facts .folded { display: block; font-size: 11px; color: var(--ink-3); }
 .comment { font-size: 12px; color: var(--ink-2); font-style: italic; margin-bottom: 8px; overflow-wrap: anywhere; }
 .hist { flex: 1; overflow-y: auto; border-top: 1px solid var(--rule); }
 .hrow { padding: 6px 0; border-bottom: 1px solid var(--rule); font-size: 12px; cursor: pointer; }
@@ -174,11 +154,14 @@ body.resizing #map { pointer-events: none; }
 .replay #slider { min-width: 0; }
 .win { gap: 8px; font-size: 12px; color: var(--ink-2); flex-wrap: wrap; border-top: 1px solid var(--rule); padding-top: 6px; margin: 0; }
 .win label { display: flex; align-items: center; gap: 5px; }
-.win input { font: inherit; font-size: 12px; color: var(--ink); background: var(--panel-2); border: 1px solid var(--rule); border-radius: 6px; padding: 2px 6px; color-scheme: light dark; }
+.win input { font: inherit; font-size: 12px; color: var(--ink); background: var(--panel-2); border: 1px solid var(--rule); border-radius: 6px; padding: 2px 6px; }
 .win input.bad { border-color: var(--bad); }
 .win .utc { color: var(--ink-3); }
 .win .btn2 { font-size: 12px; padding: 3px 12px; }
 .win .err { color: var(--bad); }
+.win .note { color: var(--accent); flex-basis: 100%; }
+.win .note:empty { display: none; }
+.win.paste input { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
 .hrow.sel { background: color-mix(in srgb, var(--accent) 12%, transparent); box-shadow: inset 3px 0 0 var(--accent); }
 .replay input[type=range] { flex: 1; accent-color: var(--accent); }
 .replay.fine { box-shadow: 0 0 0 2px var(--accent), 0 2px 10px rgba(0,0,0,.12); }

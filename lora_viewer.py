@@ -66,6 +66,7 @@ DEFAULT_CONFIG = {
     "message_route": "auto",        # auto | rf | net
     "rf_path": "WIDE1-1",
     "keep_internet_packets_days": 30,
+    "theme": "system",              # system (follow Windows) | light | dark
 }
 EDITABLE = [k for k in DEFAULT_CONFIG if k != "setup_done"]
 
@@ -637,6 +638,8 @@ def apply_settings(new: dict) -> dict:
         c[k] = bool(c[k])
     if c["message_route"] not in ("auto", "rf", "net"):
         c["message_route"] = "auto"
+    if c["theme"] not in ("system", "light", "dark"):
+        c["theme"] = "system"
     if errs:
         return {"ok": False, "errors": errs}
     aprs_changed = any(c[k] != CFG[k] for k in ("callsign", "igate_call", "message_call", "home_lat", "home_lon",
@@ -692,6 +695,83 @@ COLS = ("id", "epoch", "source", "src", "dest", "path", "raw", "rssi", "snr", "k
 def rows(sql, args=()):
     with DB_LOCK:
         return [dict(r) for r in DB.execute(sql, args).fetchall()]
+
+
+# Station types from the APRS symbol: the same table as the map key in ui/app.js (keep the two in step).
+# The same letter means different things on the primary "/" and alternate/overlay tables.
+MOVING_SYMBOLS = {            # type: (primary-table codes, alternate/overlay-table codes)
+    "people":   ("[e", ""),
+    "vehicles": (">kuvjRUafP4", ">kuv"),
+    "bikes":    ("b<", ""),
+    "craft":    ("sY'^OCX", "s^"),
+}
+
+
+def is_moving_symbol(table, code) -> int:
+    if not code:
+        return 0
+    i = 0 if table == "/" else 1
+    return int(any(code in codes[i] for codes in MOVING_SYMBOLS.values() if codes[i]))
+
+
+DB.create_function("moving_sym", 2, is_moving_symbol, deterministic=True)
+
+PACKET_CAP = 40000      # safety limit on what one load sends to the window (RF and my own are never capped)
+
+
+def load_packets(since: float, until: float) -> dict:
+    """Packets for the window, by priority, without changing anything stored:
+       0 = heard/gated by my iGate, my own callsign, messages to me: all of them
+       1 = moving stations (people, vehicles, bikes, boats/aircraft by symbol): all of them
+       2 = fixed stations (iGates, digis, WX, homes…): back-to-back exact repeats folded, keeping the
+           first and latest of each run; the latest carries "rep" = how many were folded into it.
+       Tiers 1-2 share PACKET_CAP, fixed stations dropped first, then the oldest."""
+    mine = G["prefix"] + "%" if G["prefix"] else "\x00"
+    igate = G["igate"] or "\x00"
+    radius = float(CFG["aprs_is_radius_km"])
+    sql = f"""
+      WITH cand AS (
+        SELECT {','.join(COLS)}, info FROM packets
+        WHERE epoch>=? AND epoch<=?
+          AND NOT (source='net' AND IFNULL(gate,'')<>? AND src NOT LIKE ?
+                   AND IFNULL(addressee,'') NOT LIKE ?
+                   AND src IN (SELECT src FROM packets WHERE source='net' AND epoch>=? AND epoch<=?
+                               GROUP BY src HAVING MIN(km) > ?))),
+      kind AS (   -- each station's type from its latest position report in the window
+        SELECT src, moving_sym(symbol_table, symbol) AS moving FROM (
+          SELECT src, symbol_table, symbol,
+                 ROW_NUMBER() OVER (PARTITION BY src ORDER BY epoch DESC, id DESC) AS rn
+          FROM cand WHERE lat IS NOT NULL) WHERE rn = 1)
+      SELECT cand.*,
+             CASE WHEN source='rf' OR IFNULL(gate,'')=? OR src LIKE ? OR IFNULL(addressee,'') LIKE ? THEN 0
+                  WHEN IFNULL(kind.moving, 0) THEN 1 ELSE 2 END AS tier,
+             LAG(info)  OVER w AS prev_info,
+             LEAD(info) OVER w AS next_info
+      FROM cand LEFT JOIN kind USING (src)
+      WINDOW w AS (PARTITION BY src ORDER BY epoch, id)
+      ORDER BY src, epoch, id"""
+    with DB_LOCK:
+        cur = DB.execute(sql, (since, until, igate, mine, mine, since, until, radius, igate, mine, mine))
+        names = [c[0] for c in cur.description]
+        allrows = [dict(zip(names, r)) for r in cur.fetchall()]
+    keep, folded, run = [], 0, {}
+    for r in allrows:
+        # a fixed station's packet in the middle of a run of identical ones is folded away
+        if r["tier"] == 2 and r["prev_info"] == r["info"] and r["next_info"] == r["info"]:
+            run[r["src"]] = run.get(r["src"], 0) + 1
+            folded += 1
+            continue
+        r["rep"] = run.pop(r["src"], 0)
+        keep.append(r)
+    always = [r for r in keep if r["tier"] == 0]
+    rest = sorted((r for r in keep if r["tier"] > 0), key=lambda r: (r["tier"], -r["epoch"]))
+    capped = len(rest) > PACKET_CAP
+    out = always + rest[:PACKET_CAP]
+    out.sort(key=lambda r: (r["epoch"], r["id"]))
+    for r in out:
+        for k in ("info", "tier", "prev_info", "next_info"):
+            r.pop(k, None)
+    return {"packets": out, "folded": folded, "capped": capped}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -762,6 +842,9 @@ class Handler(BaseHTTPRequestHandler):
                 if "from" in q:
                     since = float(q["from"])
                 until = float(q.get("to", 0)) or 1e12
+                if not after:       # a full load: by priority, fixed-station repeats folded
+                    return self.json(load_packets(since, until))
+                # Polls for what's new since the last load: small, so sent as they are.
                 # Apply the area radius to what's already stored too (as the APRS-IS r/ filter does for
                 # new packets): hide internet stations whose every position in this window is outside
                 # it. Mine, messages to me, and anything my iGate heard or gated always show.
@@ -776,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
                                 ORDER BY epoch DESC LIMIT 15000""",
                             (since, until, after, G["igate"] or "\x00", mine, mine, since, until,
                              float(CFG["aprs_is_radius_km"])))
-                return self.json(data[::-1])
+                return self.json({"packets": data[::-1], "folded": 0, "capped": False})
             if u.path == "/api/messages":
                 return self.json(rows("SELECT * FROM messages ORDER BY epoch DESC LIMIT 3000")[::-1])
             if u.path == "/api/coverage":
@@ -798,6 +881,9 @@ class Handler(BaseHTTPRequestHandler):
             body = f.read_bytes()
             if f.name == "index.html":
                 body = body.replace(b"__VIEWER_TOKEN__", TOKEN.encode())
+                # the theme goes in before the page draws, so there's no flash of the wrong one
+                theme = CFG["theme"] if CFG["theme"] in ("light", "dark") else "system"
+                body = body.replace(b'<html lang="en">', f'<html lang="en" data-theme="{theme}">'.encode(), 1)
             if ctype.startswith("text/") or ctype.endswith("javascript"):
                 ctype += "; charset=utf-8"
             return self.send(body, ctype)

@@ -20,11 +20,21 @@ const post = (path, body) => fetch(path, {
 // ---------------------------------------------------------------- helpers
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+// A colour variable as the browser resolves it for the current theme (the variables hold
+// light-dark(...), which only becomes a real colour once it's applied to something).
+let cssProbe;
+function css(name) {
+  if (!cssProbe) { cssProbe = document.createElement("i"); cssProbe.hidden = true; document.body.appendChild(cssProbe); }
+  cssProbe.style.color = `var(${name})`;
+  return getComputedStyle(cssProbe).color;
+}
 const pad = (n) => String(n).padStart(2, "0");
 const utc = (e) => { const d = new Date(e * 1000); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`; };
 const utcDate = (e) => new Date(e * 1000).toISOString().slice(0, 10);
 const fullTime = (e) => `${utcDate(e)} ${utc(e)} UTC`;
+// day/month/year, as the From/To boxes show it
+const dmyTime = (e) => { const d = new Date(e * 1000);
+  return `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}/${d.getUTCFullYear()} ${utc(e)} UTC`; };
 function ago(sec) {
   sec = Math.max(0, Math.round(sec));
   if (sec < 60) return `${sec} s ago`;
@@ -91,8 +101,9 @@ function buildStations(pk) {
   const m = new Map();
   for (const p of pk) {
     let s = m.get(p.src);
-    if (!s) m.set(p.src, s = { call: p.src, n: 0, rf: 0, lora: false, last: null, pos: null, best: null, track: [] });
+    if (!s) m.set(p.src, s = { call: p.src, n: 0, rep: 0, rf: 0, lora: false, last: null, pos: null, best: null, track: [] });
     s.n++; s.last = p;
+    s.rep += p.rep || 0;   // identical fixed-station beacons folded into this one by the server
     if (p.lora) s.lora = true;
     if (p.source === "rf" || p.gate === S.cfg?.igate_call) s.rf++;
     if (p.rssi != null && (s.best == null || p.rssi > s.best)) s.best = p.rssi;
@@ -243,8 +254,9 @@ function renderMap(stations) {
         const on = p === picked;
         L.circleMarker([p.lat, p.lon], { radius: on ? 6 : 4, color: on ? css("--ink") : "#fff", weight: on ? 2 : 1.5,
           fillColor: col, fillOpacity: 1 })
-          .bindTooltip(`${fullTime(p.epoch)}`, { direction: "top", offset: [0, -4] })
-          .on("click", () => pickPacket(p.id))
+          .bindTooltip(`${dmyTime(p.epoch)}<br><small>Click to copy this time for From / To</small>`,
+            { direction: "top", offset: [0, -4] })
+          .on("click", () => { pickPacket(p.id); copyTime(p.epoch); })
           .addTo(tracks);
       }
     }
@@ -320,7 +332,11 @@ function renderLog(pk, stations) {
     }).join("");
   }
   $("#logfoot").textContent = `${total} packet${total === 1 ? "" : "s"}` + (total > 400 ? " · newest 400 shown" : "") +
-    ` · ${stations.size} station${stations.size === 1 ? "" : "s"}`;
+    ` · ${stations.size} station${stations.size === 1 ? "" : "s"}` +
+    (S.folded ? " · fixed-station repeats folded" : "") +
+    (S.capped ? " · limit reached: use From/To for older fixed stations" : "");
+  $("#logfoot").title = S.folded ? `${S.folded} identical repeat beacons from fixed stations aren't listed (they're still saved). ` +
+    "Your iGate's packets, your own callsign and moving stations are always shown in full." : "";
 }
 
 // ---------------------------------------------------------------- station panel
@@ -351,7 +367,8 @@ function renderPanel(stations, pk) {
     ${dev ? `<div class="via">${esc(dev)}</div>` : ""}
     <div class="facts">
       <div>Last heard<b>${ago(upTo() - last.epoch)}</b></div>
-      <div>Packets<b>${s.n}${s.rf ? ` · ${s.rf} via your iGate` : ""}</b></div>
+      <div>Packets<b>${s.n + s.rep}${s.rf ? ` · ${s.rf} via your iGate` : ""}</b>${s.rep
+        ? `<small class="folded" title="Identical repeat beacons are kept in the database but not listed">${s.rep} repeat${s.rep === 1 ? "" : "s"} folded</small>` : ""}</div>
       <div>Distance<b>${pos ? fmtKm(pos.km) : "no position"}</b></div>
       <div>Best signal<b>${s.best != null ? s.best + " dBm" : "—"}</b></div>
     </div>
@@ -462,6 +479,10 @@ async function openSettings(first = false) {
   if (!s.startup_available) $("#startup-note").textContent = "Available when running LoRa-iGate-Viewer.exe.";
   const syncMin = () => { sm.disabled = !sw.checked || !s.startup_available; sm.closest("label").classList.toggle("off", sm.disabled); };
   sw.onchange = syncMin; syncMin();
+  // theme previews as you pick it; closing without saving puts the saved one back
+  const th = f.namedItem("theme"), savedTheme = s.theme || "system";
+  th.onchange = () => { document.documentElement.dataset.theme = th.value; render(); };
+  $("#settings-close").onclick = () => { document.documentElement.dataset.theme = savedTheme; $("#modal").hidden = true; render(); };
   f.namedItem("aprs_is_passcode").value = "";
   f.namedItem("aprs_is_passcode").placeholder = s.has_passcode ? "Saved · type to change" : "Blank = receive only";
   $("#settings-title").textContent = first ? "Welcome — set up your iGate" : "Settings";
@@ -552,6 +573,23 @@ function syncSlider() {
   $("#live").classList.toggle("on", S.replay == null && !S.win);
 }
 
+// Clicking a track dot "copies" its time; the next click in From or To pastes it there.
+function copyTime(epoch) {
+  S.copied = epoch;
+  $("#win-err").textContent = "";
+  $("#win-note").textContent = `Copied ${dmyTime(epoch)} · click From or To to paste`;
+  $("#winform").classList.add("paste");
+}
+function pasteTime(input) {
+  if (S.copied == null) return false;
+  input.value = toInput(S.copied);
+  input.classList.remove("bad");
+  S.copied = null;
+  $("#win-note").textContent = "";
+  $("#winform").classList.remove("paste");
+  return true;
+}
+
 // From/To boxes hold UTC times (like the rest of the app) as "YYYY-MM-DDTHH:MM"
 const toInput = (e) => new Date(e * 1000).toISOString().slice(0, 16);
 const fromInput = (v) => v ? Date.parse(v + ":00Z") / 1000 : NaN;
@@ -576,9 +614,9 @@ async function loadAll() {
   const gen = ++S.gen;
   S.loading = true;
   try {
-    const pk = await api(`/api/packets?${winQuery()}`);
+    const res = await api(`/api/packets?${winQuery()}`);
     if (gen !== S.gen) return;
-    S.packets = pk;
+    S.packets = res.packets; S.folded = res.folded; S.capped = res.capped;
     S.lastId = S.packets.reduce((m, p) => Math.max(m, p.id), 0);
   } finally { if (gen === S.gen) S.loading = false; }
   render();
@@ -588,7 +626,7 @@ async function pollPackets() {
     S.now = Date.now() / 1000;
     if (S.loading || (S.win && S.win[1] < S.now - 60)) return;   // a range wholly in the past gets nothing new
     const gen = S.gen;
-    const add = await api(`/api/packets?${winQuery()}&after=${S.lastId}`);
+    const add = (await api(`/api/packets?${winQuery()}&after=${S.lastId}`)).packets;
     if (gen !== S.gen || S.loading) return;
     if (add.length) {
       S.packets.push(...add);
@@ -681,11 +719,20 @@ function wire() {
   const wf = $("#win-from"), wt = $("#win-to");
   const clearWin = () => { S.win = null; wf.value = wt.value = ""; wf.classList.remove("bad"); wt.classList.remove("bad"); $("#win-err").textContent = ""; };
   const prefill = () => { if (!wf.value && !wt.value) { const [a, b] = range(); wf.value = toInput(a); wt.value = toInput(b); } };
-  wf.onfocus = wt.onfocus = prefill;
+  // a time copied from a track dot pastes into whichever box is clicked; otherwise fill both with the period
+  for (const box of [wf, wt]) {
+    box.onfocus = () => { if (!pasteTime(box)) prefill(); };
+    box.addEventListener("pointerdown", () => { if (document.activeElement === box) pasteTime(box); });
+  }
   $("#winform").onsubmit = (e) => {
     e.preventDefault();
+    // one box left empty: it means the start or end of the current period
+    const [ra, rb] = range();
+    if (!wf.value && wt.value) wf.value = toInput(ra);
+    if (wf.value && !wt.value) wt.value = toInput(rb);
     prefill();
-    const a = fromInput(wf.value), b = fromInput(wt.value);
+    let a = fromInput(wf.value), b = fromInput(wt.value);
+    if (b < a) { [a, b] = [b, a]; [wf.value, wt.value] = [wt.value, wf.value]; }   // picked in either order
     wf.classList.toggle("bad", isNaN(a)); wt.classList.toggle("bad", isNaN(b) || (!isNaN(a) && b <= a));
     if (isNaN(a) || isNaN(b) || b <= a) { $("#win-err").textContent = isNaN(a) || isNaN(b) ? "Enter both times" : "To must be after From"; return; }
     $("#win-err").textContent = "";
@@ -760,7 +807,6 @@ function wire() {
   // settings
   $("#gear").onclick = () => openSettings(false);
   $("#settings").onsubmit = saveSettings;
-  $("#settings-close").onclick = () => { $("#modal").hidden = true; };
   $("#test-igate").onclick = testIgate;
   document.querySelectorAll("[data-layer]").forEach((cb) => cb.onchange = () => {
     S.layers[cb.dataset.layer] = cb.checked;

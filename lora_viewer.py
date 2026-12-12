@@ -67,6 +67,7 @@ DEFAULT_CONFIG = {
     "rf_path": "WIDE1-1",
     "keep_internet_packets_days": 30,
     "theme": "system",              # system (follow Windows) | light | dark
+    "minimise_to_tray": False,      # minimise to a tray icon instead of the taskbar
 }
 EDITABLE = [k for k in DEFAULT_CONFIG if k != "setup_done"]
 
@@ -639,7 +640,7 @@ def apply_settings(new: dict) -> dict:
             errs[k] = f"Decimal degrees, {lo} to {hi}"
     if c["aprs_is_passcode"] and not re.match(r"^-?\d{1,6}$", c["aprs_is_passcode"]):
         errs["aprs_is_passcode"] = "The APRS-IS passcode is a number"
-    for k in ("home_from_beacon", "igate_times_are_utc", "aprs_is_enabled"):
+    for k in ("home_from_beacon", "igate_times_are_utc", "aprs_is_enabled", "minimise_to_tray"):
         c[k] = bool(c[k])
     if c["message_route"] not in ("auto", "rf", "net"):
         c["message_route"] = "auto"
@@ -1023,7 +1024,7 @@ def _focus_existing_window() -> bool:
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def each(hwnd, _):
         n = u32.GetWindowTextLengthW(hwnd)
-        if n and u32.IsWindowVisible(hwnd):
+        if n:       # hidden windows too: the other copy may be minimised to the tray
             buf = ctypes.create_unicode_buffer(n + 1)
             u32.GetWindowTextW(hwnd, buf, n + 1)
             if buf.value.startswith(APP_NAME) and exe_of(hwnd) == me:
@@ -1035,6 +1036,8 @@ def _focus_existing_window() -> bool:
     if not found:
         return False
     hwnd = found[0]
+    if not u32.IsWindowVisible(hwnd):
+        u32.ShowWindow(hwnd, 5)                                   # SW_SHOW (it was in the tray)
     u32.ShowWindow(hwnd, 9 if u32.IsIconic(hwnd) else 5)      # SW_RESTORE (back to its last size) / SW_SHOW
     u32.SetForegroundWindow(hwnd)
     return True
@@ -1057,6 +1060,96 @@ def already_running() -> bool:
     return True
 
 
+def _own_window_hwnd():
+    """This process's main window (visible or hidden), found by title."""
+    import ctypes
+    from ctypes import wintypes
+    u32, me, found = ctypes.windll.user32, os.getpid(), []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        n = u32.GetWindowTextLengthW(hwnd)
+        if pid.value == me and n:
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u32.GetWindowTextW(hwnd, buf, n + 1)
+            if buf.value.startswith(APP_NAME):
+                found.append(hwnd)
+                return False
+        return True
+
+    u32.EnumWindows(each, 0)
+    return found[0] if found else None
+
+
+class Tray:
+    """Optional minimise-to-tray: when the setting is on, minimising hides the window and shows an icon
+    by the clock; clicking it brings the window back, right-click → Exit closes the app."""
+
+    def __init__(self, window, title):
+        self.w, self.title = window, title
+        self.icon, self.ready = None, threading.Event()
+        self.hidden = False
+        self.maximised = False
+
+    def _ensure(self):
+        if self.icon:
+            return True
+        try:
+            import pystray
+            from PIL import Image
+            img = Image.open(UI_DIR / "icon.png")
+            menu = pystray.Menu(pystray.MenuItem("Show", lambda *_: self.restore(), default=True),
+                                pystray.MenuItem("Exit", lambda *_: self.quit()))
+            self.icon = pystray.Icon("LoRaIGateViewer", img, self.title, menu)
+            threading.Thread(target=self.icon.run, kwargs={"setup": lambda ic: self.ready.set()}, daemon=True).start()
+            return self.ready.wait(5)
+        except Exception:
+            log.exception("tray icon unavailable")
+            self.icon = None
+            return False
+
+    def to_tray(self):
+        if self.hidden or not self._ensure():
+            return False
+        self.hidden = True
+        self.icon.visible = True
+        self.w.hide()
+        threading.Thread(target=self._watch, daemon=True).start()
+        return True
+
+    def restore(self):
+        if not self.hidden:
+            return
+        self.hidden = False
+        if self.icon:
+            self.icon.visible = False
+        self.w.show()
+        self.w.maximize() if self.maximised else self.w.restore()
+
+    def _watch(self):
+        # another launch (single instance) may show the window directly: drop the tray icon then
+        while self.hidden:
+            time.sleep(1)
+            h = _own_window_hwnd()
+            if h and self.hidden and __import__("ctypes").windll.user32.IsWindowVisible(h):
+                self.hidden = False
+                if self.icon:
+                    self.icon.visible = False
+
+    def quit(self):
+        self.hidden = False
+        if self.icon:
+            self.icon.visible = False
+            self.icon.stop()
+        self.w.destroy()
+
+    def on_minimised(self):
+        if CFG.get("minimise_to_tray"):
+            self.to_tray()
+
+
 def main():
     if "--headless" not in sys.argv and already_running():
         log.info("another copy is already running; brought it to the front and exiting")
@@ -1072,10 +1165,22 @@ def main():
     try:
         import webview
         title = f"{APP_NAME} · {G['igate']}" if G["igate"] else APP_NAME
-        webview.create_window(title, url, width=1440, height=900, min_size=(900, 600),
-                              minimized="--minimised" in sys.argv)
+        start_min = "--minimised" in sys.argv
+        tray_start = start_min and CFG.get("minimise_to_tray")
+        win = webview.create_window(title, url, width=1440, height=900, min_size=(900, 600),
+                                    minimized=start_min and not tray_start, hidden=bool(tray_start))
+        tray = Tray(win, title)
+        win.events.minimized += lambda *_: tray.on_minimised()
+        win.events.maximized += lambda *_: setattr(tray, "maximised", True)
+        win.events.restored += lambda *_: setattr(tray, "maximised", False) if not tray.hidden else None
+
+        def started():
+            if tray_start and not tray.to_tray():
+                win.show()          # no tray available: don't leave the window invisible
         # not private: keep the window's remembered choices (map key, divider, filters) between launches
-        webview.start(private_mode=False, storage_path=str(BASE_DIR / "window-data"))
+        webview.start(started, private_mode=False, storage_path=str(BASE_DIR / "window-data"))
+        if tray.icon:
+            tray.icon.stop()
     except Exception:
         log.exception("window failed, falling back to browser")
         import webbrowser

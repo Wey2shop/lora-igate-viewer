@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="viewer-token" content="__VIEWER_TOKEN__">
 <title>LoRa iGate Viewer</title>
+<link rel="icon" href="icon.png">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -195,7 +196,7 @@
       <fieldset id="startup-set">
         <legend><span class="step">5</span> Windows</legend>
         <label class="check"><input type="checkbox" name="start_with_windows"> Start automatically when I sign in to Windows</label>
-        <label class="check indent"><input type="checkbox" name="start_minimised"> Start minimised to the taskbar</label>
+        <label class="check indent"><input type="checkbox" name="start_minimised"> Start minimised</label>
         <small class="hint" id="startup-note">Keeps your packet history complete, since the iGate only holds its last 10 packets.</small>
       </fieldset>
       <fieldset>
@@ -209,6 +210,8 @@
             </select>
           </label>
         </div>
+        <label class="check"><input type="checkbox" name="minimise_to_tray"> Minimise to the system tray (by the clock) instead of the taskbar</label>
+        <small class="hint">Click the tray icon to bring the window back; right-click it to exit.</small>
       </fieldset>
       <details>
         <summary>Advanced</summary>

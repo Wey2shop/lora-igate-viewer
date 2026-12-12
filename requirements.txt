@@ -4,3 +4,5 @@ pythonnet==3.2.1
 proxy_tools==0.1.0
 bottle==0.13.5
 pyinstaller==6.22.3
+pystray==0.19.5
+Pillow==13.0.0

@@ -6,7 +6,7 @@ if not exist .venv (
 )
 .venv\Scripts\python.exe -m pip install --upgrade pip >nul
 .venv\Scripts\python.exe -m pip install -r requirements.txt || goto :err
-.venv\Scripts\pyinstaller.exe --noconfirm --onefile --windowed --name LoRa-iGate-Viewer ^
+.venv\Scripts\pyinstaller.exe --noconfirm --onefile --windowed --name LoRa-iGate-Viewer --icon "%~dp0icon.ico" ^
   --add-data "%~dp0ui;ui" --distpath . --workpath build --specpath build lora_viewer.py || goto :err
 rmdir /s /q build
 echo.

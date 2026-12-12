@@ -117,6 +117,8 @@ Click **Save** and you're running.
   corner to resize it. Double-click that corner to put it back.
 - **Map key:** tick station types on/off, "only moving", "only mine", coverage and distance rings. Click **Map key ▾** to tuck it away.
 - **Divider:** drag the bar between the log and the map to resize. Double-click it to reset.
+- **Minimise to tray:** tick it in Settings → Appearance and minimising puts the viewer in the
+  system tray by the clock instead of the taskbar. Click the icon to bring it back; right-click → Exit.
 - **Pin / auto-hide the log:** the pin at the right of the log tabs unpins the log so the map
   fills the window; move the mouse to the left edge and the log slides out, then away again.
 - **Replay:** drag the slider or press ▶ to play back the period; **Live** returns to now.
